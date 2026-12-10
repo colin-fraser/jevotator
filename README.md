@@ -38,12 +38,12 @@ Minimal bare list (sibling questions batch in one call; branches fire conditiona
 - reframe
 ```
 
-Or mix multiple annotators, probability triggers, and config (see [examples/batteries/hybrid.yaml](examples/batteries/hybrid.yaml)):
+Or mix multiple annotators, probability triggers, concurrency limits, and QC audits (see [examples/batteries/hybrid.yaml](examples/batteries/hybrid.yaml) and [examples/batteries/audit.yaml](examples/batteries/audit.yaml)):
 
 ```yaml
 annotators:
-  fast:  { backend: jev, model: typesafe/jev-1.13 }
-  judge: { backend: chat, model: openai/gpt-4.1-mini, reasoning: true }
+  fast:  { backend: jev, model: typesafe/jev-1.13, max_concurrency: 16 }
+  judge: { backend: chat, model: openai/gpt-4.1-mini, reasoning: true, max_concurrency: 4 }
 default_annotator: fast
 id: id
 state: [preceding_text, sentence]
@@ -57,14 +57,20 @@ questions:
               question: contestability
               annotator: judge
   - reframe
+
+audit:                       # optional QC pass on a reproducible subset (prints agreement report)
+  annotator: judge
+  sample: 0.10               # fraction (0..1] or exact int count; mode: independent | mirror_primary | both
+  seed: 42
 ```
 
 ## 3. Run on CSV or JSON
 
 ```bash
-jevotator validate examples/batteries/hybrid.yaml -i examples/sample.csv
-jevotator quote    examples/batteries/hybrid.yaml -i examples/sample.csv
-jevotator run      examples/batteries/hybrid.yaml -i examples/sample.csv -o out.csv --yes
+jevotator validate examples/batteries/audit.yaml -i examples/sample.csv
+jevotator quote    examples/batteries/audit.yaml -i examples/sample.csv
+jevotator run      examples/batteries/audit.yaml -i examples/sample.csv -j 16 -o out.csv --yes
+jevotator report   out.json   # standalone agreement report from saved JSON/JSONL output
 ```
 
 Or from Python:
@@ -72,8 +78,9 @@ Or from Python:
 ```python
 from jevotator import annotate
 
-res = annotate("examples/batteries/simple.yaml", "examples/questions", "examples/sample.csv")
+res = annotate("examples/batteries/audit.yaml", "examples/questions", "examples/sample.csv", threads=16)
 rows = res.to_flat_rows()
+print(res.agreement().summary())
 ```
 
-Built-in backends: `decisions`, `jev`, `chat`, `mock`. Register your own with `register_backend(name, factory)` by subclassing `Backend` (one method: `decide`).
+Built-in backends: `decisions`, `jev`, `chat`, `mock`. Register your own with `register_backend(name, factory)` by subclassing `Backend` (one method: `decide`). See [NEWS.md](NEWS.md) for recent updates.

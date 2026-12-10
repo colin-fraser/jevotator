@@ -1,8 +1,9 @@
-"""Wave-batched parallel battery runner with per-annotator limits, caching, quoting, and budgets."""
+"""Wave-batched parallel battery runner with per-annotator limits, audits, caching, quoting, and budgets."""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import threading
 import time
@@ -13,8 +14,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .agreement import AgreementReport, compute_agreement
 from .backends import Answer, Backend, DecideResult, get_backend
-from .battery import AnnotatorSpec, Battery, QuestionNode
+from .battery import (
+    AnnotatorSpec,
+    AuditSpec,
+    Battery,
+    QuestionNode,
+    _required_aliases_for_targets,
+)
 from .cache import AnswerCache
 from .errors import BatteryValidationError, BudgetExceededError
 from .question import QuestionIndex, RenderedQuestion, canonical_sha
@@ -81,9 +89,62 @@ def _ensure_http_pool_size(backend: Backend, target_size: int) -> None:
     session.mount("http://", adapter)
 
 
+def _hash_u64(seed: int, scope: str, key: str) -> int:
+    digest = hashlib.sha256(f"{seed}:{scope}:{key}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def _hash_fraction(seed: int, scope: str, key: str) -> float:
+    return _hash_u64(seed, scope, key) / float(1 << 64)
+
+
+def _row_sample_key(battery: Battery, row: Mapping[str, Any], state_sha: str) -> str:
+    if battery.id_col is not None and battery.id_col in row and row[battery.id_col] is not None:
+        return str(row[battery.id_col])
+    return state_sha
+
+
+def _select_audit_indices(
+    audit: AuditSpec,
+    battery: Battery,
+    rows: Sequence[Mapping[str, Any]],
+) -> set[int]:
+    """Deterministically select row indices to be evaluated by an AuditSpec."""
+    n = len(rows)
+    if n == 0:
+        return set()
+    scope = f"audit:{audit.name}"
+    if isinstance(audit.sample, float):
+        if audit.sample >= 1.0:
+            return set(range(n))
+        selected: set[int] = set()
+        for i, row in enumerate(rows):
+            state_sha = canonical_sha(battery.extract_state(row))
+            key = _row_sample_key(battery, row, state_sha)
+            if _hash_fraction(audit.seed, scope, key) < audit.sample:
+                selected.add(i)
+        return selected
+
+    # Exact integer count: deterministic hash-rank ordering over rows.
+    k = min(int(audit.sample), n)
+    ranked: list[tuple[int, int]] = []
+    for i, row in enumerate(rows):
+        state_sha = canonical_sha(battery.extract_state(row))
+        key = _row_sample_key(battery, row, state_sha)
+        ranked.append((_hash_u64(audit.seed, scope, f"{key}:{i}"), i))
+    ranked.sort()
+    return {idx for _, idx in ranked[:k]}
+
+
+def _node_sampled(node: QuestionNode, row_key: str) -> bool:
+    if node.sample is None or node.sample >= 1.0:
+        return True
+    return _hash_fraction(node.seed, f"node:{node.alias}", row_key) < node.sample
+
+
 @dataclass(frozen=True)
 class ItemResult:
-    """Annotation result for a single input row."""
+    """Annotation result for a single input row (primary answers + optional audit passes)."""
 
     index: int
     row: dict[str, Any]
@@ -93,6 +154,7 @@ class ItemResult:
     api_calls: int
     cache_hits: int
     cost_usd: float
+    audits: dict[str, dict[str, Answer]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -126,21 +188,29 @@ class Quote:
     est_usd_min: float
     est_usd_max: float
     by_backend: dict[str, BackendQuote] = field(default_factory=dict)
+    audit_counts: dict[str, int] = field(default_factory=dict)
 
     def summary(self) -> str:
         lines = [
             f"Battery:        {self.battery_name}",
             f"Backend:        {self.backend_id}",
             f"Items:          {self.n_items}",
-            f"Cached Qs:      {self.known_cached_questions}",
-            f"Uncached Qs:    {self.known_uncached_questions} (known)",
-            f"API calls:      {self.known_uncached_calls} known"
-            + (
-                f" (up to {self.known_uncached_calls + self.max_conditional_calls} if all branches fire)"
-                if self.max_conditional_calls > 0
-                else ""
-            ),
         ]
+        if self.audit_counts:
+            audit_str = ", ".join(f"{name}={cnt}" for name, cnt in self.audit_counts.items())
+            lines.append(f"Audit sample:   {audit_str}")
+        lines.extend(
+            [
+                f"Cached Qs:      {self.known_cached_questions}",
+                f"Uncached Qs:    {self.known_uncached_questions} (known)",
+                f"API calls:      {self.known_uncached_calls} known"
+                + (
+                    f" (up to {self.known_uncached_calls + self.max_conditional_calls} if all branches fire)"
+                    if self.max_conditional_calls > 0
+                    else ""
+                ),
+            ]
+        )
         if len(self.by_backend) <= 1:
             lines.append(f"Rate:           ${self.usd_per_call:.5f}/call ({self.usd_per_call_source})")
         else:
@@ -180,10 +250,15 @@ class RunResult:
     total_cost_usd: float
     elapsed_seconds: float
     alias_supports_probabilities: dict[str, bool] = field(default_factory=dict)
+    audit_supports_probabilities: dict[str, bool] = field(default_factory=dict)
 
     def to_flat_rows(self, include_probabilities: bool = True) -> list[dict[str, Any]]:
-        """Flatten results to one dict per item with `<alias>` and `p_<alias>_<choice>` columns."""
+        """Flatten results to one dict per item with primary + optional audit columns."""
         aliases = self.battery.unique_aliases()
+        audit_targets = {
+            audit.name: self.battery.audit_target_aliases(audit)
+            for audit in self.battery.audits
+        }
         out: list[dict[str, Any]] = []
         for item in self.items:
             rec: dict[str, Any] = dict(item.row)
@@ -191,10 +266,7 @@ class RunResult:
                 q = self.index[qid]
                 ans = item.answers.get(alias)
                 val = ans.value if ans is not None else None
-                if isinstance(val, (dict, list)):
-                    rec[alias] = json.dumps(val, ensure_ascii=False)
-                else:
-                    rec[alias] = val
+                rec[alias] = json.dumps(val, ensure_ascii=False) if isinstance(val, (dict, list)) else val
                 emit_probs = (
                     include_probabilities
                     and q.kind == "choice"
@@ -205,20 +277,67 @@ class RunResult:
                     for choice_name in q.choices:
                         col = f"p_{alias}_{choice_name}"
                         rec[col] = probs.get(choice_name) if probs is not None else None
+
+            for audit in self.battery.audits:
+                sampled = audit.name in item.audits
+                rec[f"audited__{audit.name}"] = sampled
+                audit_ans_map = item.audits.get(audit.name) or {}
+                emit_audit_probs = (
+                    include_probabilities
+                    and self.audit_supports_probabilities.get(audit.name, True)
+                )
+                for alias, qid in audit_targets[audit.name]:
+                    q = self.index[qid]
+                    ans = audit_ans_map.get(alias)
+                    val = ans.value if ans is not None else None
+                    col_name = f"{alias}__{audit.name}"
+                    rec[col_name] = (
+                        json.dumps(val, ensure_ascii=False) if isinstance(val, (dict, list)) else val
+                    )
+                    if emit_audit_probs and q.kind == "choice":
+                        probs = ans.probabilities if ans is not None else None
+                        for choice_name in q.choices:
+                            rec[f"p_{col_name}_{choice_name}"] = (
+                                probs.get(choice_name) if probs is not None else None
+                            )
             out.append(rec)
         return out
 
     def to_nested_records(self) -> list[dict[str, Any]]:
-        """Serialize results as structured dicts with nested `answers` per item."""
+        """Serialize results as structured dicts with nested `answers` (and `audits` if present)."""
+        has_audits = bool(self.battery.audits) or any(it.audits for it in self.items)
         out: list[dict[str, Any]] = []
         for item in self.items:
-            out.append(
-                {
-                    **item.row,
-                    "answers": {alias: ans.to_dict() for alias, ans in item.answers.items()},
+            rec: dict[str, Any] = {
+                **item.row,
+                "answers": {alias: ans.to_dict() for alias, ans in item.answers.items()},
+            }
+            if has_audits:
+                rec["audits"] = {
+                    aname: {alias: ans.to_dict() for alias, ans in amap.items()}
+                    for aname, amap in item.audits.items()
                 }
-            )
+            out.append(rec)
         return out
+
+    def agreement(self) -> AgreementReport:
+        """Compute inter-annotator agreement metrics for all audit passes in this run."""
+        question_order = {
+            audit.name: [alias for alias, _ in self.battery.audit_target_aliases(audit)]
+            for audit in self.battery.audits
+        }
+        question_kinds = {
+            alias: self.index[qid].kind for alias, qid in self.battery.unique_aliases()
+        }
+        records = [
+            {"answers": it.answers, "audits": it.audits}
+            for it in self.items
+        ]
+        return compute_agreement(
+            records,
+            question_order=question_order,
+            question_kinds=question_kinds,
+        )
 
 
 class Runner:
@@ -283,33 +402,61 @@ class Runner:
         spec = self.battery.resolve_annotator(node)
         return self._instantiate_spec(spec)
 
+    def audit_backend_for(self, audit: AuditSpec) -> Backend:
+        """Resolve the Backend instance that will execute an AuditSpec."""
+        if self._override_backend is not None:
+            return self._override_backend
+
+        has_inline_override = (
+            audit.backend is not None or audit.model is not None or bool(audit.backend_config)
+        )
+        if not has_inline_override and audit.annotator is not None and audit.annotator in self._named_backends:
+            return self._named_backends[audit.annotator]
+        if not has_inline_override and audit.name in self._named_backends:
+            return self._named_backends[audit.name]
+
+        spec = self.battery.resolve_audit_annotator(audit)
+        return self._instantiate_spec(spec)
+
     def resolved_backends(self) -> list[Backend]:
-        """Ordered list of distinct Backend instances used across all nodes in the battery."""
+        """Ordered list of distinct Backend instances used across primary nodes and audits."""
         seen: dict[str, Backend] = {}
         for node in self.battery.all_nodes():
             be = self.backend_for(node)
             if be.cache_identity not in seen:
                 seen[be.cache_identity] = be
+        for audit in self.battery.audits:
+            be = self.audit_backend_for(audit)
+            if be.cache_identity not in seen:
+                seen[be.cache_identity] = be
         return list(seen.values())
 
     def _build_limiters(self) -> dict[str, _BackendLimiter]:
-        """Build per-backend concurrency/rate limiters from battery annotator specs."""
+        """Build per-backend concurrency/rate limiters from battery + audit specs."""
         max_conc: dict[str, int | None] = {}
         rate_lim: dict[str, float | None] = {}
 
-        for node in self.battery.all_nodes():
-            be = self.backend_for(node)
-            bid = be.cache_identity
-            try:
-                spec = self.battery.resolve_annotator(node)
-            except BatteryValidationError:
-                continue
+        def _record(bid: str, spec: AnnotatorSpec) -> None:
             if spec.max_concurrency is not None:
                 prev = max_conc.get(bid)
                 max_conc[bid] = spec.max_concurrency if prev is None else min(prev, spec.max_concurrency)
             if spec.rate_limit is not None:
                 prev_r = rate_lim.get(bid)
                 rate_lim[bid] = spec.rate_limit if prev_r is None else min(prev_r, spec.rate_limit)
+
+        for node in self.battery.all_nodes():
+            be = self.backend_for(node)
+            try:
+                _record(be.cache_identity, self.battery.resolve_annotator(node))
+            except BatteryValidationError:
+                continue
+
+        for audit in self.battery.audits:
+            be = self.audit_backend_for(audit)
+            try:
+                _record(be.cache_identity, self.battery.resolve_audit_annotator(audit))
+            except BatteryValidationError:
+                continue
 
         limiters: dict[str, _BackendLimiter] = {}
         for bid in set(max_conc) | set(rate_lim):
@@ -320,7 +467,7 @@ class Runner:
         return limiters
 
     def validate(self, rows: Sequence[Mapping[str, Any]] | None = None) -> list[str]:
-        """Validate battery against question index, each node's backend, and optional input rows."""
+        """Validate battery against question index, each node/audit backend, and optional input rows."""
         input_cols: set[str] | None = None
         if rows:
             first_keys = set(rows[0].keys())
@@ -346,12 +493,17 @@ class Runner:
             except BatteryValidationError:
                 return frozenset({"choice", "text", "json"})
 
+        def _audit_info(audit: AuditSpec) -> tuple[str, bool, frozenset[str]]:
+            be = self.audit_backend_for(audit)
+            return be.name, be.supports_probabilities, be.supported_question_types
+
         return self.battery.validate(
             self.index,
             input_columns=input_cols,
             supports_probabilities=_supports_probs,
             backend_name=_backend_name,
             supported_question_types=_supported_types,
+            audit_backend_info=_audit_info,
         )
 
     def _usd_per_call(self, backend: Backend) -> tuple[float, str]:
@@ -362,7 +514,7 @@ class Runner:
         return backend.default_usd_per_call, "default"
 
     def quote(self, rows: Sequence[Mapping[str, Any]]) -> Quote:
-        """Estimate uncached work and USD cost across all backends without making API calls."""
+        """Estimate uncached work and USD cost across all primary and audit backends."""
         self.validate(rows)
 
         backends_by_id: dict[str, Backend] = {
@@ -373,11 +525,24 @@ class Runner:
         uncached_calls: dict[str, int] = {bid: 0 for bid in backends_by_id}
         cond_calls: dict[str, int] = {bid: 0 for bid in backends_by_id}
 
-        for row in rows:
-            state = self.battery.extract_state(row)
-            state_sha = canonical_sha(state)
+        audit_indices = {
+            audit.name: _select_audit_indices(audit, self.battery, rows)
+            for audit in self.battery.audits
+        }
+        audit_counts = {name: len(idxs) for name, idxs in audit_indices.items()}
+        nodes_by_alias = {n.alias: n for n in self.battery.all_nodes()}
 
-            active: list[QuestionNode] = list(self.battery.roots)
+        def _simulate_tree(
+            row: Mapping[str, Any],
+            state_sha: str,
+            row_key: str,
+            be_fn: Callable[[QuestionNode], Backend],
+            allowed_aliases: set[str] | None = None,
+        ) -> tuple[dict[str, Answer], list[QuestionNode]]:
+            active: list[QuestionNode] = [
+                n for n in self.battery.roots
+                if (allowed_aliases is None or n.alias in allowed_aliases) and _node_sampled(n, row_key)
+            ]
             answered: dict[str, Answer] = {}
             uncached_parents: list[QuestionNode] = []
 
@@ -389,7 +554,7 @@ class Runner:
                 wave_missed_backends: set[str] = set()
 
                 for node in wave_nodes:
-                    be = self.backend_for(node)
+                    be = be_fn(node)
                     bid = be.cache_identity
                     q = self.index[node.question_id]
                     rq = q.render(self.battery.resolve_params(node, q, row, answered=answered))
@@ -399,7 +564,9 @@ class Runner:
                         answered[node.alias] = hit
                         for br in node.branches:
                             if br.trigger.matches(hit.choice, hit.probabilities):
-                                next_active.extend(br.children)
+                                for child in br.children:
+                                    if (allowed_aliases is None or child.alias in allowed_aliases) and _node_sampled(child, row_key):
+                                        next_active.append(child)
                     else:
                         uncached_q[bid] += 1
                         wave_missed_backends.add(bid)
@@ -411,9 +578,84 @@ class Runner:
 
             if uncached_parents:
                 for bid, extra in _max_remaining_calls_by_backend(
-                    uncached_parents, self.backend_for
+                    uncached_parents, be_fn, allowed_aliases=allowed_aliases
                 ).items():
                     cond_calls[bid] = cond_calls.get(bid, 0) + extra
+
+            return answered, uncached_parents
+
+        for idx, row in enumerate(rows):
+            state = self.battery.extract_state(row)
+            state_sha = canonical_sha(state)
+            row_key = _row_sample_key(self.battery, row, state_sha)
+
+            primary_cached, primary_uncached = _simulate_tree(row, state_sha, row_key, self.backend_for)
+
+            for audit in self.battery.audits:
+                if idx not in audit_indices[audit.name]:
+                    continue
+                audit_be = self.audit_backend_for(audit)
+                audit_bid = audit_be.cache_identity
+                target_set = set(audit.questions) if audit.questions is not None else None
+                subtree = (
+                    _required_aliases_for_targets(self.battery.roots, target_set)
+                    if target_set is not None
+                    else None
+                )
+
+                if audit.mode == "mirror_primary":
+                    # Mirror whatever primary asks: known cached primary answers are known calls;
+                    # if primary has uncached branches, mirror might need 1 conditional call on audit_be.
+                    known_mirror_nodes = [
+                        nodes_by_alias[a]
+                        for a in primary_cached
+                        if a in nodes_by_alias and (target_set is None or a in target_set)
+                    ]
+                    has_miss = False
+                    for node in known_mirror_nodes:
+                        q = self.index[node.question_id]
+                        rq = q.render(self.battery.resolve_params(node, q, row, answered=primary_cached))
+                        if self.cache and self.cache.get(audit_bid, state_sha, rq.sha) is not None:
+                            cached_q[audit_bid] += 1
+                        else:
+                            uncached_q[audit_bid] += 1
+                            has_miss = True
+                    if has_miss:
+                        uncached_calls[audit_bid] += 1
+                    if primary_uncached:
+                        # Primary might trigger additional questions that mirror_primary will evaluate.
+                        cond_calls[audit_bid] += 1
+                else:
+                    audit_cached, audit_uncached = _simulate_tree(
+                        row,
+                        state_sha,
+                        row_key,
+                        lambda _n, _be=audit_be: _be,
+                        allowed_aliases=subtree,
+                    )
+                    if audit.mode == "both":
+                        # Any primary-asked question not already answered by audit's independent walk
+                        # requires at most 1 additional batched call on audit_be.
+                        extra_known = [
+                            nodes_by_alias[a]
+                            for a in primary_cached
+                            if a not in audit_cached
+                            and a in nodes_by_alias
+                            and (target_set is None or a in target_set)
+                        ]
+                        extra_miss = False
+                        for node in extra_known:
+                            q = self.index[node.question_id]
+                            rq = q.render(self.battery.resolve_params(node, q, row, answered={**primary_cached, **audit_cached}))
+                            if self.cache and self.cache.get(audit_bid, state_sha, rq.sha) is not None:
+                                cached_q[audit_bid] += 1
+                            else:
+                                uncached_q[audit_bid] += 1
+                                extra_miss = True
+                        if extra_miss:
+                            uncached_calls[audit_bid] += 1
+                        elif primary_uncached or audit_uncached:
+                            cond_calls[audit_bid] += 1
 
         by_backend: dict[str, BackendQuote] = {}
         for bid, be in backends_by_id.items():
@@ -462,6 +704,7 @@ class Runner:
             est_usd_min=total_min,
             est_usd_max=total_max,
             by_backend=by_backend,
+            audit_counts=audit_counts,
         )
 
     def run(
@@ -471,14 +714,7 @@ class Runner:
         max_usd: float | None = None,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> RunResult:
-        """Execute the battery over all rows in parallel waves.
-
-        Parallelism operates at two levels:
-        1. Across rows: up to `threads` rows execute concurrently.
-        2. Within a wave: when a wave sends questions to multiple distinct backends,
-           those backend calls execute concurrently on a dedicated wave pool.
-        Per-annotator `max_concurrency` and `rate_limit` caps are enforced across all threads.
-        """
+        """Execute the battery (and any configured audit passes) over all rows in parallel."""
         if threads < 1:
             raise ValueError(f"threads must be >= 1, got {threads}")
 
@@ -491,7 +727,6 @@ class Runner:
                     f"({q.known_uncached_calls} known uncached calls). Aborting before any API calls."
                 )
 
-        # Pre-instantiate all backends and scale HTTP pools before spawning worker threads.
         backends = self.resolved_backends()
         for be in backends:
             _ensure_http_pool_size(be, threads * max(1, len(backends)))
@@ -500,6 +735,15 @@ class Runner:
             node.alias: self.backend_for(node).supports_probabilities
             for node in self.battery.all_nodes()
         }
+        audit_probs = {
+            audit.name: self.audit_backend_for(audit).supports_probabilities
+            for audit in self.battery.audits
+        }
+        audit_indices = {
+            audit.name: _select_audit_indices(audit, self.battery, rows)
+            for audit in self.battery.audits
+        }
+        nodes_by_alias = {n.alias: n for n in self.battery.all_nodes()}
         limiters = self._build_limiters()
 
         t0 = time.monotonic()
@@ -520,8 +764,8 @@ class Runner:
                         f"Completed answers have been saved to cache."
                     )
 
-        use_wave_pool = threads > 1 and len(backends) > 1
-        wave_pool_workers = min(threads * len(backends), 64) if use_wave_pool else 0
+        use_wave_pool = threads > 1 and (len(backends) > 1 or bool(self.battery.audits))
+        wave_pool_workers = min(threads * max(2, len(backends)), 64) if use_wave_pool else 0
 
         with contextlib.ExitStack() as stack:
             wave_pool: ThreadPoolExecutor | None = (
@@ -534,9 +778,14 @@ class Runner:
                 nonlocal completed
                 if stop_event.is_set():
                     raise _CancelledError()
+                row_audits = [
+                    audit for audit in self.battery.audits if idx in audit_indices[audit.name]
+                ]
                 res = self._execute_row(
                     idx,
                     row,
+                    row_audits=row_audits,
+                    nodes_by_alias=nodes_by_alias,
                     check_budget=_check_budget,
                     limiters=limiters,
                     stop_event=stop_event,
@@ -592,6 +841,7 @@ class Runner:
             total_cost_usd=sum(it.cost_usd for it in items),
             elapsed_seconds=elapsed,
             alias_supports_probabilities=alias_probs,
+            audit_supports_probabilities=audit_probs,
         )
 
     def _call_backend_group(
@@ -639,19 +889,24 @@ class Runner:
 
         return group_answers, call_cost
 
-    def _execute_row(
+    def _execute_tree(
         self,
-        idx: int,
         row: Mapping[str, Any],
+        state: Mapping[str, Any],
+        state_sha: str,
+        row_key: str,
+        be_fn: Callable[[QuestionNode], Backend],
         check_budget: Callable[[float], None],
         limiters: Mapping[str, _BackendLimiter],
         stop_event: threading.Event,
         wave_pool: ThreadPoolExecutor | None,
-    ) -> ItemResult:
-        state = self.battery.extract_state(row)
-        state_sha = canonical_sha(state)
-
-        active: list[QuestionNode] = list(self.battery.roots)
+        allowed_aliases: set[str] | None = None,
+    ) -> tuple[dict[str, Answer], int, int, int, float]:
+        active: list[QuestionNode] = [
+            n
+            for n in self.battery.roots
+            if (allowed_aliases is None or n.alias in allowed_aliases) and _node_sampled(n, row_key)
+        ]
         answered: dict[str, Answer] = {}
         waves = 0
         api_calls = 0
@@ -669,7 +924,7 @@ class Runner:
             uncached_by_backend: dict[str, tuple[Backend, list[tuple[QuestionNode, RenderedQuestion]]]] = {}
 
             for node in wave_nodes:
-                be = self.backend_for(node)
+                be = be_fn(node)
                 bid = be.cache_identity
                 q = self.index[node.question_id]
                 rq = q.render(self.battery.resolve_params(node, q, row, answered=answered))
@@ -699,7 +954,6 @@ class Runner:
                     if call_cost is not None:
                         cost_usd += call_cost
             elif len(uncached_by_backend) > 1:
-                # Dispatch distinct backends within the same wave concurrently.
                 sub_futures = [
                     wave_pool.submit(
                         self._call_backend_group,
@@ -733,8 +987,226 @@ class Runner:
                 ans = answered[node.alias]
                 for br in node.branches:
                     if br.trigger.matches(ans.choice, ans.probabilities):
-                        next_active.extend(br.children)
+                        for child in br.children:
+                            if (allowed_aliases is None or child.alias in allowed_aliases) and _node_sampled(child, row_key):
+                                next_active.append(child)
             active = next_active
+
+        return answered, waves, api_calls, cache_hits, cost_usd
+
+    def _execute_mirror_nodes(
+        self,
+        nodes: list[QuestionNode],
+        be: Backend,
+        row: Mapping[str, Any],
+        state: Mapping[str, Any],
+        state_sha: str,
+        seed_answers: Mapping[str, Answer],
+        check_budget: Callable[[float], None],
+        limiters: Mapping[str, _BackendLimiter],
+        stop_event: threading.Event,
+    ) -> tuple[dict[str, Answer], int, int, float]:
+        """Evaluate an explicit list of nodes on a single audit backend (one batched call)."""
+        if not nodes:
+            return {}, 0, 0, 0.0
+
+        bid = be.cache_identity
+        out: dict[str, Answer] = {}
+        api_calls = 0
+        cache_hits = 0
+        cost_usd = 0.0
+
+        uncached: list[tuple[QuestionNode, RenderedQuestion]] = []
+        for node in nodes:
+            q = self.index[node.question_id]
+            rq = q.render(self.battery.resolve_params(node, q, row, answered=seed_answers))
+            hit = self.cache.get(bid, state_sha, rq.sha) if self.cache else None
+            if hit is not None:
+                out[node.alias] = hit
+                cache_hits += 1
+            else:
+                uncached.append((node, rq))
+
+        if uncached:
+            group_answers, call_cost = self._call_backend_group(
+                bid,
+                be,
+                state,
+                state_sha,
+                uncached,
+                check_budget=check_budget,
+                limiter=limiters.get(bid),
+                stop_event=stop_event,
+            )
+            out.update(group_answers)
+            api_calls += 1
+            if call_cost is not None:
+                cost_usd += call_cost
+
+        return out, api_calls, cache_hits, cost_usd
+
+    def _execute_audit(
+        self,
+        audit: AuditSpec,
+        row: Mapping[str, Any],
+        state: Mapping[str, Any],
+        state_sha: str,
+        row_key: str,
+        primary_answers: Mapping[str, Answer],
+        nodes_by_alias: Mapping[str, QuestionNode],
+        check_budget: Callable[[float], None],
+        limiters: Mapping[str, _BackendLimiter],
+        stop_event: threading.Event,
+    ) -> tuple[dict[str, Answer], int, int, float]:
+        audit_be = self.audit_backend_for(audit)
+        target_set = set(audit.questions) if audit.questions is not None else None
+        subtree = (
+            _required_aliases_for_targets(self.battery.roots, target_set)
+            if target_set is not None
+            else None
+        )
+
+        if audit.mode == "mirror_primary":
+            mirror_nodes = [
+                nodes_by_alias[a]
+                for a in primary_answers
+                if a in nodes_by_alias and (target_set is None or a in target_set)
+            ]
+            return self._execute_mirror_nodes(
+                mirror_nodes,
+                audit_be,
+                row,
+                state,
+                state_sha,
+                seed_answers=primary_answers,
+                check_budget=check_budget,
+                limiters=limiters,
+                stop_event=stop_event,
+            )
+
+        # mode == "independent" or mode == "both"
+        ind_answers, _, api_calls, cache_hits, cost_usd = self._execute_tree(
+            row=row,
+            state=state,
+            state_sha=state_sha,
+            row_key=row_key,
+            be_fn=lambda _n, _be=audit_be: _be,
+            check_budget=check_budget,
+            limiters=limiters,
+            stop_event=stop_event,
+            wave_pool=None,
+            allowed_aliases=subtree,
+        )
+
+        combined = dict(ind_answers)
+        if audit.mode == "both":
+            missing_mirror = [
+                nodes_by_alias[a]
+                for a in primary_answers
+                if a not in combined
+                and a in nodes_by_alias
+                and (target_set is None or a in target_set)
+            ]
+            if missing_mirror:
+                m_ans, m_calls, m_hits, m_cost = self._execute_mirror_nodes(
+                    missing_mirror,
+                    audit_be,
+                    row,
+                    state,
+                    state_sha,
+                    seed_answers={**primary_answers, **combined},
+                    check_budget=check_budget,
+                    limiters=limiters,
+                    stop_event=stop_event,
+                )
+                combined.update(m_ans)
+                api_calls += m_calls
+                cache_hits += m_hits
+                cost_usd += m_cost
+
+        if target_set is not None:
+            combined = {a: ans for a, ans in combined.items() if a in target_set}
+
+        return combined, api_calls, cache_hits, cost_usd
+
+    def _execute_row(
+        self,
+        idx: int,
+        row: Mapping[str, Any],
+        row_audits: list[AuditSpec],
+        nodes_by_alias: Mapping[str, QuestionNode],
+        check_budget: Callable[[float], None],
+        limiters: Mapping[str, _BackendLimiter],
+        stop_event: threading.Event,
+        wave_pool: ThreadPoolExecutor | None,
+    ) -> ItemResult:
+        state = self.battery.extract_state(row)
+        state_sha = canonical_sha(state)
+        row_key = _row_sample_key(self.battery, row, state_sha)
+
+        # Primary run
+        answered, waves, api_calls, cache_hits, cost_usd = self._execute_tree(
+            row=row,
+            state=state,
+            state_sha=state_sha,
+            row_key=row_key,
+            be_fn=self.backend_for,
+            check_budget=check_budget,
+            limiters=limiters,
+            stop_event=stop_event,
+            wave_pool=wave_pool,
+        )
+
+        # Audit passes for this row (can run concurrently if multiple audits sampled this row)
+        audits_out: dict[str, dict[str, Answer]] = {}
+        if len(row_audits) == 1 or wave_pool is None:
+            for audit in row_audits:
+                a_ans, a_calls, a_hits, a_cost = self._execute_audit(
+                    audit,
+                    row,
+                    state,
+                    state_sha,
+                    row_key,
+                    primary_answers=answered,
+                    nodes_by_alias=nodes_by_alias,
+                    check_budget=check_budget,
+                    limiters=limiters,
+                    stop_event=stop_event,
+                )
+                audits_out[audit.name] = a_ans
+                api_calls += a_calls
+                cache_hits += a_hits
+                cost_usd += a_cost
+        elif len(row_audits) > 1:
+            sub_futures = {
+                audit.name: wave_pool.submit(
+                    self._execute_audit,
+                    audit,
+                    row,
+                    state,
+                    state_sha,
+                    row_key,
+                    answered,
+                    nodes_by_alias,
+                    check_budget,
+                    limiters,
+                    stop_event,
+                )
+                for audit in row_audits
+            }
+            audit_err: BaseException | None = None
+            for aname, fut in sub_futures.items():
+                try:
+                    a_ans, a_calls, a_hits, a_cost = fut.result()
+                    audits_out[aname] = a_ans
+                    api_calls += a_calls
+                    cache_hits += a_hits
+                    cost_usd += a_cost
+                except BaseException as exc:
+                    if audit_err is None:
+                        audit_err = exc
+            if audit_err is not None:
+                raise audit_err
 
         return ItemResult(
             index=idx,
@@ -745,6 +1217,7 @@ class Runner:
             api_calls=api_calls,
             cache_hits=cache_hits,
             cost_usd=cost_usd,
+            audits=audits_out,
         )
 
 
@@ -765,6 +1238,7 @@ def _dedupe_wave(
 def _max_remaining_calls_by_backend(
     uncached_parents: Sequence[QuestionNode],
     backend_for: Callable[[QuestionNode], Backend],
+    allowed_aliases: set[str] | None = None,
 ) -> dict[str, int]:
     """Upper bound on additional conditional wave calls per backend below uncached parents."""
     counts: dict[str, int] = {}
@@ -773,6 +1247,7 @@ def _max_remaining_calls_by_backend(
         for parent in uncached_parents
         for br in parent.branches
         for child in br.children
+        if allowed_aliases is None or child.alias in allowed_aliases
     ]
     while frontier:
         seen_bids: set[str] = set()
@@ -780,7 +1255,9 @@ def _max_remaining_calls_by_backend(
         for node in frontier:
             seen_bids.add(backend_for(node).cache_identity)
             for br in node.branches:
-                next_frontier.extend(br.children)
+                for child in br.children:
+                    if allowed_aliases is None or child.alias in allowed_aliases:
+                        next_frontier.append(child)
         for bid in seen_bids:
             counts[bid] = counts.get(bid, 0) + 1
         frontier = next_frontier

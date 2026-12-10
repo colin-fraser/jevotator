@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import Sequence
 
+from .agreement import compute_agreement
 from .backends import get_backend, list_backends
 from .battery import Battery
 from .cache import AnswerCache
@@ -146,6 +148,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         include_probabilities=not args.no_probs,
         flat=True if args.flat else None,
     )
+    if args.report:
+        rep_path = Path(args.report)
+        rep_path.parent.mkdir(parents=True, exist_ok=True)
+        rep_path.write_text(
+            json.dumps(res.agreement().to_dict(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
     if not args.quiet:
         print(
             f"Done: {len(res.items)} item(s), {res.total_api_calls} API call(s), "
@@ -153,6 +163,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f"in {res.elapsed_seconds:.2f}s",
             file=sys.stderr,
         )
+        if res.battery.audits:
+            print("", file=sys.stderr)
+            print(res.agreement().summary(), file=sys.stderr)
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    records = read_rows(args.results, fmt=args.input_format)
+    rep = compute_agreement(records)
+    if args.as_json:
+        print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(rep.summary())
     return 0
 
 
@@ -210,8 +233,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt for paid backends.")
     p_run.add_argument("--no-probs", action="store_true", help="Omit p_<q>_<choice> columns from flat output.")
     p_run.add_argument("--flat", action="store_true", help="Emit flat rows even for JSON/JSONL output.")
+    p_run.add_argument("--report", default=None, help="Optional JSON path to save the audit agreement report.")
     p_run.add_argument("--quiet", action="store_true", help="Suppress progress/summary output on stderr.")
     p_run.set_defaults(func=_cmd_run)
+
+    # report
+    p_rep = sub.add_parser("report", help="Print an inter-annotator agreement report from saved JSON/JSONL output.")
+    p_rep.add_argument("results", help="Path to saved nested results (.json or .jsonl).")
+    p_rep.add_argument("--input-format", default=None, choices=["json", "jsonl"], help="Override input format.")
+    p_rep.add_argument("--json", dest="as_json", action="store_true", help="Output agreement report as JSON.")
+    p_rep.set_defaults(func=_cmd_report)
 
     return parser
 

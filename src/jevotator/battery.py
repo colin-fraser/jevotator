@@ -22,6 +22,7 @@ _ALLOWED_BATTERY_KEYS = {
     "rate_limit",
     "annotators",
     "default_annotator",
+    "audit",
     "id",
     "state",
     "params",
@@ -37,8 +38,24 @@ _ALLOWED_NODE_KEYS = {
     "backend",
     "model",
     "backend_config",
+    "sample",
+    "seed",
 }
 _ANNOTATOR_SPEC_KEYS = {"backend", "model", "backend_config", "max_concurrency", "rate_limit"}
+_ALLOWED_AUDIT_KEYS = {
+    "name",
+    "annotator",
+    "backend",
+    "model",
+    "backend_config",
+    "max_concurrency",
+    "rate_limit",
+    "sample",
+    "seed",
+    "questions",
+    "mode",
+}
+_VALID_AUDIT_MODES = {"independent", "mirror_primary", "both"}
 
 
 @dataclass(frozen=True)
@@ -54,6 +71,23 @@ class AnnotatorSpec:
     def key(self) -> tuple[str, str | None, str]:
         """Hashable identity key for deduplicating backend instances (excludes rate/concurrency)."""
         return (self.backend.strip().lower(), self.model, canonical_sha(self.backend_config))
+
+
+@dataclass(frozen=True)
+class AuditSpec:
+    """Configuration for a quality-control / multi-annotation audit pass over sampled rows."""
+
+    name: str
+    annotator: str | None = None
+    backend: str | None = None
+    model: str | None = None
+    backend_config: dict[str, Any] = field(default_factory=dict)
+    max_concurrency: int | None = None
+    rate_limit: float | None = None
+    sample: float | int = 1.0  # float in (0, 1] = fraction; int >= 1 = exact count
+    seed: int = 0
+    questions: tuple[str, ...] | None = None  # optional subset of aliases to audit
+    mode: str = "independent"  # independent | mirror_primary | both
 
 
 @dataclass(frozen=True)
@@ -76,6 +110,8 @@ class QuestionNode:
     backend: str | None = None
     model: str | None = None
     backend_config: dict[str, Any] = field(default_factory=dict)
+    sample: float | None = None  # optional fraction in (0, 1] for per-node sampling
+    seed: int = 0
 
 
 @dataclass(frozen=True)
@@ -91,6 +127,7 @@ class Battery:
     rate_limit: float | None = None
     annotators: dict[str, AnnotatorSpec] = field(default_factory=dict)
     default_annotator: str | None = None
+    audits: tuple[AuditSpec, ...] = ()
     id_col: str | None = None
     state_cols: tuple[str, ...] | None = None
     params: dict[str, Any] = field(default_factory=dict)
@@ -165,6 +202,7 @@ class Battery:
         default_annotator = (
             str(data["default_annotator"]) if data.get("default_annotator") is not None else None
         )
+        audits = _parse_audits(data.get("audit"))
 
         id_col = str(data["id"]) if data.get("id") is not None else None
 
@@ -199,6 +237,7 @@ class Battery:
             rate_limit=rate_limit,
             annotators=annotators,
             default_annotator=default_annotator,
+            audits=audits,
             id_col=id_col,
             state_cols=state_cols,
             params=dict(params),
@@ -256,6 +295,56 @@ class Battery:
             max_concurrency=None if switching_backend else base.max_concurrency,
             rate_limit=None if switching_backend else base.rate_limit,
         )
+
+    def resolve_audit_annotator(self, audit: AuditSpec) -> AnnotatorSpec:
+        """Resolve the effective AnnotatorSpec for an AuditSpec."""
+        if audit.annotator is not None:
+            if audit.annotator not in self.annotators:
+                raise BatteryValidationError(
+                    f"Audit {audit.name!r} references unknown annotator {audit.annotator!r}; "
+                    f"defined annotators: {sorted(self.annotators.keys())}."
+                )
+            base = self.annotators[audit.annotator]
+        elif audit.backend is not None:
+            base = AnnotatorSpec(backend=audit.backend)
+        else:
+            raise BatteryValidationError(
+                f"Audit {audit.name!r} must specify an 'annotator' (from annotators:) or a 'backend'."
+            )
+
+        if audit.backend is None and audit.model is None and not audit.backend_config and audit.max_concurrency is None and audit.rate_limit is None:
+            return base
+
+        switching_backend = (
+            audit.backend is not None and audit.backend.strip().lower() != base.backend.strip().lower()
+        )
+        eff_backend = audit.backend if audit.backend is not None else base.backend
+        if switching_backend:
+            eff_model = audit.model
+            eff_config = dict(audit.backend_config)
+            eff_conc = audit.max_concurrency
+            eff_rate = audit.rate_limit
+        else:
+            eff_model = audit.model if audit.model is not None else base.model
+            eff_config = {**base.backend_config, **audit.backend_config}
+            eff_conc = audit.max_concurrency if audit.max_concurrency is not None else base.max_concurrency
+            eff_rate = audit.rate_limit if audit.rate_limit is not None else base.rate_limit
+
+        return AnnotatorSpec(
+            backend=eff_backend,
+            model=eff_model,
+            backend_config=eff_config,
+            max_concurrency=eff_conc,
+            rate_limit=eff_rate,
+        )
+
+    def audit_target_aliases(self, audit: AuditSpec) -> list[tuple[str, str]]:
+        """Ordered (alias, question_id) pairs targeted by an AuditSpec."""
+        all_aliases = self.unique_aliases()
+        if audit.questions is None:
+            return all_aliases
+        target_set = set(audit.questions)
+        return [(a, qid) for a, qid in all_aliases if a in target_set]
 
     def all_nodes(self) -> list[QuestionNode]:
         """All QuestionNodes in depth-first traversal order."""
@@ -323,6 +412,7 @@ class Battery:
         supports_probabilities: bool | Callable[[QuestionNode], bool] = True,
         backend_name: str | Callable[[QuestionNode], str] | None = None,
         supported_question_types: Collection[str] | Callable[[QuestionNode], Collection[str]] | None = None,
+        audit_backend_info: Callable[[AuditSpec], tuple[str, bool, Collection[str]]] | None = None,
     ) -> list[str]:
         """Validate this battery against a QuestionIndex and optional input column set.
 
@@ -465,6 +555,63 @@ class Battery:
         for root in self.roots:
             _check(root, ())
 
+        # Validate audit specs
+        alias_to_qid = dict(self.unique_aliases())
+        seen_audit_names: set[str] = set()
+        has_prob_triggers = any(
+            br.trigger.uses_probability for n in self.all_nodes() for br in n.branches
+        )
+        for audit in self.audits:
+            if audit.name in seen_audit_names:
+                errors.append(
+                    f"Duplicate audit name {audit.name!r}; set distinct 'name:' values on audit entries."
+                )
+            seen_audit_names.add(audit.name)
+
+            try:
+                self.resolve_audit_annotator(audit)
+            except BatteryValidationError as exc:
+                errors.append(str(exc))
+
+            if audit.questions is not None:
+                unknown_q = [a for a in audit.questions if a not in alias_to_qid]
+                if unknown_q:
+                    errors.append(
+                        f"Audit {audit.name!r} references unknown question alias(es) {unknown_q}; "
+                        f"available: {list(alias_to_qid.keys())}."
+                    )
+
+            if audit_backend_info is not None:
+                try:
+                    be_name, be_probs, be_types = audit_backend_info(audit)
+                except BatteryValidationError:
+                    be_name, be_probs, be_types = audit.backend or audit.name, True, {"choice", "text", "json"}
+
+                # Check every question this audit might execute is supported by the audit backend.
+                if audit.mode == "mirror_primary" and audit.questions is not None:
+                    checked_aliases = [a for a in audit.questions if a in alias_to_qid]
+                elif audit.questions is not None:
+                    checked_aliases = list(_required_aliases_for_targets(self.roots, set(audit.questions)))
+                else:
+                    checked_aliases = list(alias_to_qid.keys())
+
+                be_type_set = set(be_types)
+                for a in checked_aliases:
+                    qid = alias_to_qid.get(a)
+                    if qid and qid in index:
+                        q = index[qid]
+                        if q.kind not in be_type_set:
+                            errors.append(
+                                f"Audit {audit.name!r} (backend {be_name!r}) cannot evaluate question "
+                                f"{qid!r} (alias {a!r}) of type {q.kind!r} (supported: {sorted(be_type_set)})."
+                            )
+
+                if audit.mode in ("independent", "both") and has_prob_triggers and not be_probs:
+                    warnings.append(
+                        f"Audit {audit.name!r} uses backend {be_name!r} (no probabilities) with mode={audit.mode!r}; "
+                        f"probability branch triggers will fall back to argmax matching during audit traversal."
+                    )
+
         if errors:
             bullet_list = "\n  - ".join(errors)
             raise BatteryValidationError(f"Battery {self.name!r} failed validation:\n  - {bullet_list}")
@@ -517,6 +664,120 @@ def _is_valid_ancestor_param(
             return False
         cur = props[field_name]
     return True
+
+
+def _required_aliases_for_targets(
+    roots: tuple[QuestionNode, ...],
+    targets: set[str],
+) -> set[str]:
+    """Return target aliases plus all ancestor aliases needed to reach them in the tree."""
+    needed: set[str] = set()
+
+    def _walk(node: QuestionNode, ancestors: list[str]) -> None:
+        if node.alias in targets:
+            needed.add(node.alias)
+            needed.update(ancestors)
+        for br in node.branches:
+            for child in br.children:
+                _walk(child, [*ancestors, node.alias])
+
+    for r in roots:
+        _walk(r, [])
+    return needed
+
+
+def _parse_audit_sample(raw: Any, ctx: str) -> float | int:
+    if raw is None or (isinstance(raw, str) and raw.strip().lower() == "all"):
+        return 1.0
+    if isinstance(raw, bool):
+        raise BatteryValidationError(f"{ctx}.sample must be a fraction in (0, 1] or positive integer, got {raw!r}")
+    if isinstance(raw, int):
+        if raw < 1:
+            raise BatteryValidationError(f"{ctx}.sample integer count must be >= 1, got {raw!r}")
+        return raw
+    if isinstance(raw, float):
+        if not (0.0 < raw <= 1.0):
+            raise BatteryValidationError(f"{ctx}.sample fraction must be in (0.0, 1.0], got {raw!r}")
+        return raw
+    raise BatteryValidationError(f"{ctx}.sample must be a fraction (0..1], positive int, or 'all', got {raw!r}")
+
+
+def _parse_audits(raw: Any) -> tuple[AuditSpec, ...]:
+    if raw is None:
+        return ()
+    entries = [raw] if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        raise BatteryValidationError("'audit' must be a mapping or a list of audit mappings")
+
+    out: list[AuditSpec] = []
+    for i, item in enumerate(entries):
+        ctx = f"audit[{i}]"
+        if not isinstance(item, dict):
+            raise BatteryValidationError(f"{ctx}: expected a mapping, got {type(item).__name__}")
+        unknown = set(item.keys()) - _ALLOWED_AUDIT_KEYS
+        if unknown:
+            raise BatteryValidationError(f"{ctx}: unknown audit key(s): {', '.join(sorted(unknown))}")
+
+        annotator = item.get("annotator")
+        if annotator is not None and (not isinstance(annotator, str) or not annotator.strip()):
+            raise BatteryValidationError(f"{ctx}.annotator must be a non-empty string")
+        backend = item.get("backend")
+        if backend is not None and (not isinstance(backend, str) or not backend.strip()):
+            raise BatteryValidationError(f"{ctx}.backend must be a non-empty string")
+        model = str(item["model"]) if item.get("model") is not None else None
+        backend_config = item.get("backend_config") or {}
+        if not isinstance(backend_config, dict):
+            raise BatteryValidationError(f"{ctx}.backend_config must be a mapping")
+
+        name_raw = item.get("name")
+        if name_raw is not None:
+            if not isinstance(name_raw, str) or not name_raw.strip():
+                raise BatteryValidationError(f"{ctx}.name must be a non-empty string")
+            name = name_raw.strip()
+        elif annotator is not None:
+            name = annotator.strip()
+        elif backend is not None:
+            name = backend.strip()
+        else:
+            raise BatteryValidationError(f"{ctx}: must specify 'annotator' or 'backend'")
+
+        sample = _parse_audit_sample(item.get("sample"), ctx)
+        seed_raw = item.get("seed", 0)
+        if isinstance(seed_raw, bool) or not isinstance(seed_raw, int):
+            raise BatteryValidationError(f"{ctx}.seed must be an integer, got {seed_raw!r}")
+
+        q_raw = item.get("questions")
+        questions: tuple[str, ...] | None = None
+        if q_raw is not None:
+            if isinstance(q_raw, str):
+                questions = (q_raw.strip(),)
+            elif isinstance(q_raw, list) and all(isinstance(x, str) and x.strip() for x in q_raw):
+                questions = tuple(x.strip() for x in q_raw)
+            else:
+                raise BatteryValidationError(f"{ctx}.questions must be a list of question aliases")
+
+        mode = str(item.get("mode") or "independent").strip().lower()
+        if mode not in _VALID_AUDIT_MODES:
+            raise BatteryValidationError(
+                f"{ctx}.mode must be one of {sorted(_VALID_AUDIT_MODES)}, got {mode!r}"
+            )
+
+        out.append(
+            AuditSpec(
+                name=name,
+                annotator=annotator.strip() if annotator is not None else None,
+                backend=backend.strip() if backend is not None else None,
+                model=model,
+                backend_config=dict(backend_config),
+                max_concurrency=_parse_positive_int(item.get("max_concurrency"), f"{ctx}.max_concurrency"),
+                rate_limit=_parse_positive_float(item.get("rate_limit"), f"{ctx}.rate_limit"),
+                sample=sample,
+                seed=seed_raw,
+                questions=questions,
+                mode=mode,
+            )
+        )
+    return tuple(out)
 
 
 def _parse_positive_int(raw: Any, field_name: str) -> int | None:
@@ -657,6 +918,25 @@ def _parse_node(item: Any, default_trigger: str, ctx: str) -> QuestionNode:
         if not isinstance(node_backend_config, dict):
             raise BatteryValidationError(f"{ctx}.backend_config: must be a mapping")
 
+        node_sample_raw = item.get("sample")
+        node_sample: float | None = None
+        if node_sample_raw is not None:
+            if isinstance(node_sample_raw, bool) or not isinstance(node_sample_raw, (int, float)):
+                raise BatteryValidationError(
+                    f"{ctx}.sample must be a fraction in (0.0, 1.0], got {node_sample_raw!r}"
+                )
+            val_f = float(node_sample_raw)
+            if not (0.0 < val_f <= 1.0):
+                raise BatteryValidationError(
+                    f"{ctx}.sample on a question node must be a fraction in (0.0, 1.0], got {node_sample_raw!r} "
+                    f"(use top-level 'audit.sample' for exact integer row counts)"
+                )
+            node_sample = val_f
+
+        node_seed_raw = item.get("seed", 0)
+        if isinstance(node_seed_raw, bool) or not isinstance(node_seed_raw, int):
+            raise BatteryValidationError(f"{ctx}.seed must be an integer, got {node_seed_raw!r}")
+
         branches = _parse_branches(item.get("then"), default_trigger=default_trigger, ctx=f"{ctx}({alias})")
         return QuestionNode(
             question_id=qid,
@@ -667,6 +947,8 @@ def _parse_node(item: Any, default_trigger: str, ctx: str) -> QuestionNode:
             backend=node_backend.strip() if node_backend is not None else None,
             model=node_model,
             backend_config=dict(node_backend_config),
+            sample=node_sample,
+            seed=node_seed_raw,
         )
 
     # Shorthand branching node: { q2: { a1: q3, ... } }

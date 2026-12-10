@@ -1,0 +1,27 @@
+# Quality-control audit battery:
+# Run all rows on fast Jev, and audit a reproducible subset on a stronger Chat model.
+
+name: scope-audit
+id: id
+state: [preceding_text, sentence]
+params:
+  unit: sentence
+
+annotators:
+  fast:  { backend: jev, model: typesafe/jev-1.13 }
+  judge: { backend: chat, model: openai/gpt-4.1, reasoning: true }
+default_annotator: fast
+
+questions:
+  - has_assertion:
+      yes:
+        - subject
+        - claim:
+            generic: contestability
+  - reframe
+
+audit:
+  annotator: judge
+  sample: 2            # exact row count (e.g. 2 or 50), or float fraction (e.g. 0.10)
+  seed: 42
+  mode: both           # independent | mirror_primary | both

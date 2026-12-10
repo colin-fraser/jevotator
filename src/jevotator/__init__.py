@@ -6,6 +6,12 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .agreement import (
+    AgreementReport,
+    AuditAgreementReport,
+    QuestionAgreement,
+    compute_agreement,
+)
 from .backends import (
     Answer,
     Backend,
@@ -18,7 +24,7 @@ from .backends import (
     list_backends,
     register_backend,
 )
-from .battery import AnnotatorSpec, Battery, Branch, QuestionNode
+from .battery import AnnotatorSpec, AuditSpec, Battery, Branch, QuestionNode
 from .cache import AnswerCache
 from .errors import (
     BackendError,
@@ -72,9 +78,12 @@ def annotate(
 
 
 __all__ = [
+    "AgreementReport",
     "AnnotatorSpec",
     "Answer",
     "AnswerCache",
+    "AuditAgreementReport",
+    "AuditSpec",
     "Backend",
     "BackendError",
     "BackendQuote",
@@ -91,6 +100,7 @@ __all__ = [
     "MissingParameterError",
     "MockBackend",
     "Question",
+    "QuestionAgreement",
     "QuestionIndex",
     "QuestionNode",
     "QuestionParseError",
@@ -101,6 +111,7 @@ __all__ = [
     "Trigger",
     "TriggerParseError",
     "annotate",
+    "compute_agreement",
     "get_backend",
     "list_backends",
     "parse_question",
