@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,8 @@ _ALLOWED_BATTERY_KEYS = {
     "backend",
     "model",
     "backend_config",
+    "max_concurrency",
+    "rate_limit",
     "annotators",
     "default_annotator",
     "id",
@@ -35,7 +38,7 @@ _ALLOWED_NODE_KEYS = {
     "model",
     "backend_config",
 }
-_ANNOTATOR_SPEC_KEYS = {"backend", "model", "backend_config"}
+_ANNOTATOR_SPEC_KEYS = {"backend", "model", "backend_config", "max_concurrency", "rate_limit"}
 
 
 @dataclass(frozen=True)
@@ -45,9 +48,11 @@ class AnnotatorSpec:
     backend: str = "jev"
     model: str | None = None
     backend_config: dict[str, Any] = field(default_factory=dict)
+    max_concurrency: int | None = None
+    rate_limit: float | None = None
 
     def key(self) -> tuple[str, str | None, str]:
-        """Hashable identity key for deduplicating backend instances."""
+        """Hashable identity key for deduplicating backend instances (excludes rate/concurrency)."""
         return (self.backend.strip().lower(), self.model, canonical_sha(self.backend_config))
 
 
@@ -82,6 +87,8 @@ class Battery:
     backend: str = "jev"
     model: str | None = None
     backend_config: dict[str, Any] = field(default_factory=dict)
+    max_concurrency: int | None = None
+    rate_limit: float | None = None
     annotators: dict[str, AnnotatorSpec] = field(default_factory=dict)
     default_annotator: str | None = None
     id_col: str | None = None
@@ -151,6 +158,9 @@ class Battery:
         if not isinstance(backend_config, dict):
             raise BatteryValidationError("'backend_config' must be a mapping")
 
+        max_concurrency = _parse_positive_int(data.get("max_concurrency"), "max_concurrency")
+        rate_limit = _parse_positive_float(data.get("rate_limit"), "rate_limit")
+
         annotators = _parse_annotators(data.get("annotators"))
         default_annotator = (
             str(data["default_annotator"]) if data.get("default_annotator") is not None else None
@@ -185,6 +195,8 @@ class Battery:
             backend=backend,
             model=model,
             backend_config=dict(backend_config),
+            max_concurrency=max_concurrency,
+            rate_limit=rate_limit,
             annotators=annotators,
             default_annotator=default_annotator,
             id_col=id_col,
@@ -207,6 +219,8 @@ class Battery:
             backend=self.backend,
             model=self.model,
             backend_config=dict(self.backend_config),
+            max_concurrency=self.max_concurrency,
+            rate_limit=self.rate_limit,
         )
 
     def resolve_annotator(self, node: QuestionNode) -> AnnotatorSpec:
@@ -239,6 +253,8 @@ class Battery:
             backend=eff_backend,
             model=eff_model,
             backend_config=eff_config,
+            max_concurrency=None if switching_backend else base.max_concurrency,
+            rate_limit=None if switching_backend else base.rate_limit,
         )
 
     def all_nodes(self) -> list[QuestionNode]:
@@ -280,11 +296,23 @@ class Battery:
         node: QuestionNode,
         question: Question,
         row: Mapping[str, Any],
+        answered: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Merge parameter values with precedence: question defaults < battery params < row < node with."""
+        """Merge parameter values: question defaults < battery params < row < answers.<alias> < node with."""
         merged: dict[str, Any] = dict(question.defaults)
         merged.update(self.params)
         merged.update(row)
+        if answered:
+            for alias, ans in answered.items():
+                val = getattr(ans, "value", ans)
+                if val is None:
+                    continue
+                if isinstance(val, (dict, list)):
+                    merged[f"answers.{alias}"] = json.dumps(val, ensure_ascii=False)
+                    if isinstance(val, dict):
+                        _flatten_answer_dict(merged, f"answers.{alias}", val)
+                else:
+                    merged[f"answers.{alias}"] = val
         merged.update(node.with_params)
         return merged
 
@@ -294,6 +322,7 @@ class Battery:
         input_columns: Collection[str] | None = None,
         supports_probabilities: bool | Callable[[QuestionNode], bool] = True,
         backend_name: str | Callable[[QuestionNode], str] | None = None,
+        supported_question_types: Collection[str] | Callable[[QuestionNode], Collection[str]] | None = None,
     ) -> list[str]:
         """Validate this battery against a QuestionIndex and optional input column set.
 
@@ -328,11 +357,12 @@ class Battery:
                         f"({sorted(input_col_set)})."
                     )
 
-        def _check(node: QuestionNode, ancestors: tuple[str, ...]) -> None:
-            if node.alias in ancestors:
+        def _check(node: QuestionNode, ancestors: tuple[tuple[str, str], ...]) -> None:
+            ancestor_aliases = tuple(a for a, _ in ancestors)
+            if node.alias in ancestor_aliases:
                 errors.append(
                     f"Question alias {node.alias!r} appears inside its own branch "
-                    f"(path: {' -> '.join((*ancestors, node.alias))})."
+                    f"(path: {' -> '.join((*ancestor_aliases, node.alias))})."
                 )
 
             spec: AnnotatorSpec | None = None
@@ -361,12 +391,25 @@ class Battery:
             q = index[node.question_id]
 
             if input_col_set is not None:
-                available = set(q.defaults) | set(self.params) | input_col_set | set(node.with_params)
-                missing_p = [p for p in q.params if p not in available]
+                ancestor_map = dict(ancestors)
+                available = (
+                    set(q.defaults)
+                    | set(self.params)
+                    | input_col_set
+                    | set(node.with_params)
+                )
+                missing_p: list[str] = []
+                for p in q.params:
+                    if p in available:
+                        continue
+                    if _is_valid_ancestor_param(p, ancestor_map, index):
+                        continue
+                    missing_p.append(p)
                 if missing_p:
                     errors.append(
                         f"Question {node.question_id!r} (alias {node.alias!r}) requires parameter(s) "
-                        f"{missing_p}, not provided by input columns, battery params, node 'with', or defaults."
+                        f"{missing_p}, not provided by input columns, battery params, ancestor answers, "
+                        f"node 'with', or defaults."
                     )
 
             node_supports_probs = (
@@ -383,21 +426,41 @@ class Battery:
             else:
                 active_backend = self.backend
 
+            if supported_question_types is not None:
+                node_types = (
+                    set(supported_question_types(node))
+                    if callable(supported_question_types)
+                    else set(supported_question_types)
+                )
+                if q.kind not in node_types:
+                    errors.append(
+                        f"Question {node.question_id!r} (alias {node.alias!r}) has type {q.kind!r}, "
+                        f"which is not supported by backend {active_backend!r} "
+                        f"(supported: {sorted(node_types)})."
+                    )
+
             valid_choices = set(q.choices.keys())
             for br in node.branches:
-                bad_labels = sorted(br.trigger.referenced_labels - valid_choices)
-                if bad_labels:
-                    errors.append(
-                        f"Branch {br.trigger.raw!r} on question {node.question_id!r} references "
-                        f"unknown choice(s) {bad_labels}; valid choices are {list(q.choices.keys())}."
-                    )
-                if br.trigger.uses_probability and not node_supports_probs:
-                    errors.append(
-                        f"Branch {br.trigger.raw!r} on question {node.question_id!r} uses a "
-                        f"probability threshold, but backend {active_backend!r} does not provide probabilities."
-                    )
+                if q.kind in ("text", "json"):
+                    if not br.trigger.always:
+                        errors.append(
+                            f"Branch {br.trigger.raw!r} on {q.kind} question {node.question_id!r} "
+                            f"cannot match choice labels; use '*' / 'always' to chain unconditionally."
+                        )
+                else:
+                    bad_labels = sorted(br.trigger.referenced_labels - valid_choices)
+                    if bad_labels:
+                        errors.append(
+                            f"Branch {br.trigger.raw!r} on question {node.question_id!r} references "
+                            f"unknown choice(s) {bad_labels}; valid choices are {list(q.choices.keys())}."
+                        )
+                    if br.trigger.uses_probability and not node_supports_probs:
+                        errors.append(
+                            f"Branch {br.trigger.raw!r} on question {node.question_id!r} uses a "
+                            f"probability threshold, but backend {active_backend!r} does not provide probabilities."
+                        )
                 for child in br.children:
-                    _check(child, (*ancestors, node.alias))
+                    _check(child, (*ancestors, (node.alias, node.question_id)))
 
         for root in self.roots:
             _check(root, ())
@@ -407,6 +470,69 @@ class Battery:
             raise BatteryValidationError(f"Battery {self.name!r} failed validation:\n  - {bullet_list}")
 
         return warnings
+
+
+def _flatten_answer_dict(target: dict[str, Any], prefix: str, obj: Mapping[str, Any]) -> None:
+    for k, v in obj.items():
+        if v is None:
+            continue
+        key = f"{prefix}.{k}"
+        if isinstance(v, dict):
+            target[key] = json.dumps(v, ensure_ascii=False)
+            _flatten_answer_dict(target, key, v)
+        elif isinstance(v, list):
+            target[key] = json.dumps(v, ensure_ascii=False)
+        else:
+            target[key] = v
+
+
+def _is_valid_ancestor_param(
+    param: str,
+    ancestor_map: Mapping[str, str],
+    index: QuestionIndex,
+) -> bool:
+    if not param.startswith("answers."):
+        return False
+    rest = param[len("answers.") :]
+    parts = rest.split(".")
+    alias = parts[0]
+    if alias not in ancestor_map:
+        return False
+    if len(parts) == 1:
+        return True
+    qid = ancestor_map[alias]
+    if qid not in index:
+        return True
+    q = index[qid]
+    if q.kind != "json":
+        return False
+    if q.schema is None:
+        return True
+    cur: Any = q.schema
+    for field_name in parts[1:]:
+        if not isinstance(cur, Mapping):
+            return False
+        props = cur.get("properties")
+        if not isinstance(props, Mapping) or field_name not in props:
+            return False
+        cur = props[field_name]
+    return True
+
+
+def _parse_positive_int(raw: Any, field_name: str) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise BatteryValidationError(f"{field_name!r} must be a positive integer, got {raw!r}")
+    return raw
+
+
+def _parse_positive_float(raw: Any, field_name: str) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or float(raw) <= 0:
+        raise BatteryValidationError(f"{field_name!r} must be a positive number, got {raw!r}")
+    return float(raw)
 
 
 def _parse_annotators(raw: Any) -> dict[str, AnnotatorSpec]:
@@ -433,6 +559,8 @@ def _parse_annotators(raw: Any) -> dict[str, AnnotatorSpec]:
         extra_cfg = dict(cfg.get("backend_config") or {})
         if not isinstance(cfg.get("backend_config") or {}, dict):
             raise BatteryValidationError(f"Annotator {name!r}.backend_config must be a mapping")
+        max_conc = _parse_positive_int(cfg.get("max_concurrency"), f"annotators.{name}.max_concurrency")
+        rate_lim = _parse_positive_float(cfg.get("rate_limit"), f"annotators.{name}.rate_limit")
         # Any additional keys (e.g. `temperature`, `reasoning`, `url`) are forwarded as backend_config
         # so annotator definitions stay concise and ergonomic.
         for k, v in cfg.items():
@@ -442,6 +570,8 @@ def _parse_annotators(raw: Any) -> dict[str, AnnotatorSpec]:
             backend=backend.strip(),
             model=model,
             backend_config=extra_cfg,
+            max_concurrency=max_conc,
+            rate_limit=rate_lim,
         )
     return out
 

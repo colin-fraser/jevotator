@@ -65,9 +65,16 @@ def _cmd_questions(args: argparse.Namespace) -> int:
         return 0
     for qid in sorted(index):
         q = index[qid]
-        choices = ", ".join(q.choices.keys())
         params = ", ".join(q.params) if q.params else "-"
-        print(f"{qid}  choices=[{choices}]  params=[{params}]")
+        if q.kind == "text":
+            print(f"{qid}  type=text  params=[{params}]")
+        elif q.kind == "json":
+            props = list((q.schema or {}).get("properties", {}).keys())
+            fields_str = f"  fields=[{', '.join(props)}]" if props else ""
+            print(f"{qid}  type=json{fields_str}  params=[{params}]")
+        else:
+            choices = ", ".join(q.choices.keys())
+            print(f"{qid}  choices=[{choices}]  params=[{params}]")
     return 0
 
 
@@ -198,7 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--output-format", default=None, choices=["csv", "json", "jsonl"], help="Override output format.")
     p_run.add_argument("--cache", default=DEFAULT_CACHE_FILE, help=f"Cache JSONL path (default: {DEFAULT_CACHE_FILE}).")
     p_run.add_argument("--no-cache", action="store_true", help="Disable caching.")
-    p_run.add_argument("--threads", type=int, default=8, help="Concurrent worker threads (default: 8).")
+    p_run.add_argument("-j", "--threads", type=int, default=8, help="Concurrent worker threads (default: 8).")
     p_run.add_argument("--max-usd", type=float, default=None, help="Hard USD spend cap.")
     p_run.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt for paid backends.")
     p_run.add_argument("--no-probs", action="store_true", help="Omit p_<q>_<choice> columns from flat output.")

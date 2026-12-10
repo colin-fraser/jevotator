@@ -1,21 +1,84 @@
-"""Wave-batched battery runner supporting per-question annotators, caching, quoting, and budgets."""
+"""Wave-batched parallel battery runner with per-annotator limits, caching, quoting, and budgets."""
 
 from __future__ import annotations
 
+import contextlib
+import json
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .backends import Answer, Backend, get_backend
+from .backends import Answer, Backend, DecideResult, get_backend
 from .battery import AnnotatorSpec, Battery, QuestionNode
 from .cache import AnswerCache
 from .errors import BatteryValidationError, BudgetExceededError
 from .question import QuestionIndex, RenderedQuestion, canonical_sha
+
+
+class _CancelledError(Exception):
+    """Internal signal used to stop worker threads cleanly when another thread fails."""
+
+
+class _BackendLimiter:
+    """Thread-safe per-backend concurrency semaphore and optional rate limiter (requests/sec)."""
+
+    def __init__(
+        self,
+        max_concurrency: int | None = None,
+        rate_limit: float | None = None,
+    ) -> None:
+        self.max_concurrency = max_concurrency
+        self.rate_limit = rate_limit
+        self._sem = threading.Semaphore(max_concurrency) if max_concurrency else None
+        self._min_interval = (1.0 / rate_limit) if rate_limit else None
+        self._rate_lock = threading.Lock()
+        self._next_allowed = 0.0
+
+    @contextlib.contextmanager
+    def acquire(self, stop_event: threading.Event | None = None) -> Iterator[None]:
+        if self._sem is not None:
+            self._sem.acquire()
+        try:
+            if stop_event is not None and stop_event.is_set():
+                raise _CancelledError()
+            if self._min_interval is not None:
+                sleep_for = 0.0
+                with self._rate_lock:
+                    now = time.monotonic()
+                    if now < self._next_allowed:
+                        sleep_for = self._next_allowed - now
+                        self._next_allowed += self._min_interval
+                    else:
+                        self._next_allowed = now + self._min_interval
+                if sleep_for > 0:
+                    if stop_event is not None:
+                        if stop_event.wait(timeout=sleep_for):
+                            raise _CancelledError()
+                    else:
+                        time.sleep(sleep_for)
+            yield
+        finally:
+            if self._sem is not None:
+                self._sem.release()
+
+
+def _ensure_http_pool_size(backend: Backend, target_size: int) -> None:
+    """Scale requests.Session adapter pool if threads exceed the backend's initial pool_maxsize."""
+    session = getattr(backend, "_session", None)
+    if session is None or target_size <= 32:
+        return
+    try:
+        from requests.adapters import HTTPAdapter
+    except ImportError:
+        return
+    adapter = HTTPAdapter(pool_connections=target_size, pool_maxsize=target_size)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
 
 
 @dataclass(frozen=True)
@@ -125,11 +188,19 @@ class RunResult:
         for item in self.items:
             rec: dict[str, Any] = dict(item.row)
             for alias, qid in aliases:
+                q = self.index[qid]
                 ans = item.answers.get(alias)
-                rec[alias] = ans.choice if ans is not None else None
-                emit_probs = include_probabilities and self.alias_supports_probabilities.get(alias, True)
+                val = ans.value if ans is not None else None
+                if isinstance(val, (dict, list)):
+                    rec[alias] = json.dumps(val, ensure_ascii=False)
+                else:
+                    rec[alias] = val
+                emit_probs = (
+                    include_probabilities
+                    and q.kind == "choice"
+                    and self.alias_supports_probabilities.get(alias, True)
+                )
                 if emit_probs:
-                    q = self.index[qid]
                     probs = ans.probabilities if ans is not None else None
                     for choice_name in q.choices:
                         col = f"p_{alias}_{choice_name}"
@@ -151,7 +222,7 @@ class RunResult:
 
 
 class Runner:
-    """Executes a Battery over rows using one or more pluggable Backends and an AnswerCache."""
+    """Executes a Battery over rows in parallel using pluggable Backends and an AnswerCache."""
 
     def __init__(
         self,
@@ -167,7 +238,6 @@ class Runner:
         self._named_backends: dict[str, Backend] = dict(annotators) if annotators else {}
         self._spec_cache: dict[tuple[str, str | None, str], Backend] = {}
 
-        # Primary/default backend (convenience attribute for single-backend callers).
         if backend is not None:
             self.backend = backend
         elif battery.default_annotator and battery.default_annotator in self._named_backends:
@@ -197,8 +267,6 @@ class Runner:
         if self._override_backend is not None:
             return self._override_backend
 
-        # If a named annotator was supplied directly to Runner(..., annotators={...})
-        # and the node has no inline backend/model/config overrides, use that instance directly.
         has_inline_override = (
             node.backend is not None or node.model is not None or bool(node.backend_config)
         )
@@ -224,6 +292,33 @@ class Runner:
                 seen[be.cache_identity] = be
         return list(seen.values())
 
+    def _build_limiters(self) -> dict[str, _BackendLimiter]:
+        """Build per-backend concurrency/rate limiters from battery annotator specs."""
+        max_conc: dict[str, int | None] = {}
+        rate_lim: dict[str, float | None] = {}
+
+        for node in self.battery.all_nodes():
+            be = self.backend_for(node)
+            bid = be.cache_identity
+            try:
+                spec = self.battery.resolve_annotator(node)
+            except BatteryValidationError:
+                continue
+            if spec.max_concurrency is not None:
+                prev = max_conc.get(bid)
+                max_conc[bid] = spec.max_concurrency if prev is None else min(prev, spec.max_concurrency)
+            if spec.rate_limit is not None:
+                prev_r = rate_lim.get(bid)
+                rate_lim[bid] = spec.rate_limit if prev_r is None else min(prev_r, spec.rate_limit)
+
+        limiters: dict[str, _BackendLimiter] = {}
+        for bid in set(max_conc) | set(rate_lim):
+            limiters[bid] = _BackendLimiter(
+                max_concurrency=max_conc.get(bid),
+                rate_limit=rate_lim.get(bid),
+            )
+        return limiters
+
     def validate(self, rows: Sequence[Mapping[str, Any]] | None = None) -> list[str]:
         """Validate battery against question index, each node's backend, and optional input rows."""
         input_cols: set[str] | None = None
@@ -237,7 +332,7 @@ class Runner:
             try:
                 return self.backend_for(node).supports_probabilities
             except BatteryValidationError:
-                return True  # already reported by battery.validate's annotator check
+                return True
 
         def _backend_name(node: QuestionNode) -> str:
             try:
@@ -245,11 +340,18 @@ class Runner:
             except BatteryValidationError:
                 return node.backend or self.battery.backend
 
+        def _supported_types(node: QuestionNode) -> frozenset[str]:
+            try:
+                return self.backend_for(node).supported_question_types
+            except BatteryValidationError:
+                return frozenset({"choice", "text", "json"})
+
         return self.battery.validate(
             self.index,
             input_columns=input_cols,
             supports_probabilities=_supports_probs,
             backend_name=_backend_name,
+            supported_question_types=_supported_types,
         )
 
     def _usd_per_call(self, backend: Backend) -> tuple[float, str]:
@@ -263,7 +365,6 @@ class Runner:
         """Estimate uncached work and USD cost across all backends without making API calls."""
         self.validate(rows)
 
-        # Ensure every distinct backend used in this battery appears in the breakdown.
         backends_by_id: dict[str, Backend] = {
             be.cache_identity: be for be in self.resolved_backends()
         }
@@ -291,7 +392,7 @@ class Runner:
                     be = self.backend_for(node)
                     bid = be.cache_identity
                     q = self.index[node.question_id]
-                    rq = q.render(self.battery.resolve_params(node, q, row))
+                    rq = q.render(self.battery.resolve_params(node, q, row, answered=answered))
                     hit = self.cache.get(bid, state_sha, rq.sha) if self.cache else None
                     if hit is not None:
                         cached_q[bid] += 1
@@ -370,7 +471,17 @@ class Runner:
         max_usd: float | None = None,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> RunResult:
-        """Execute the battery over all rows in parallel waves."""
+        """Execute the battery over all rows in parallel waves.
+
+        Parallelism operates at two levels:
+        1. Across rows: up to `threads` rows execute concurrently.
+        2. Within a wave: when a wave sends questions to multiple distinct backends,
+           those backend calls execute concurrently on a dedicated wave pool.
+        Per-annotator `max_concurrency` and `rate_limit` caps are enforced across all threads.
+        """
+        if threads < 1:
+            raise ValueError(f"threads must be >= 1, got {threads}")
+
         self.validate(rows)
         if max_usd is not None:
             q = self.quote(rows)
@@ -380,15 +491,21 @@ class Runner:
                     f"({q.known_uncached_calls} known uncached calls). Aborting before any API calls."
                 )
 
-        # Pre-instantiate all backends before spawning worker threads.
+        # Pre-instantiate all backends and scale HTTP pools before spawning worker threads.
+        backends = self.resolved_backends()
+        for be in backends:
+            _ensure_http_pool_size(be, threads * max(1, len(backends)))
+
         alias_probs = {
             node.alias: self.backend_for(node).supports_probabilities
             for node in self.battery.all_nodes()
         }
+        limiters = self._build_limiters()
 
         t0 = time.monotonic()
         total = len(rows)
         spend_lock = threading.Lock()
+        stop_event = threading.Event()
         spent_usd = 0.0
         completed = 0
 
@@ -397,29 +514,74 @@ class Runner:
             with spend_lock:
                 spent_usd += delta
                 if max_usd is not None and spent_usd > max_usd:
+                    stop_event.set()
                     raise BudgetExceededError(
                         f"Cumulative spend ${spent_usd:.4f} exceeded max_usd=${max_usd:.4f}. "
                         f"Completed answers have been saved to cache."
                     )
 
-        def _run_one(idx_row: tuple[int, Mapping[str, Any]]) -> ItemResult:
-            nonlocal completed
-            idx, row = idx_row
-            res = self._execute_row(idx, row, check_budget=_check_budget)
-            with spend_lock:
-                completed += 1
-                done = completed
-            if on_progress is not None:
-                on_progress(done, total)
-            return res
+        use_wave_pool = threads > 1 and len(backends) > 1
+        wave_pool_workers = min(threads * len(backends), 64) if use_wave_pool else 0
 
-        indexed = list(enumerate(rows))
-        if threads <= 1 or len(indexed) <= 1:
-            items = [_run_one(pair) for pair in indexed]
-        else:
-            with ThreadPoolExecutor(max_workers=threads) as ex:
-                items = list(ex.map(_run_one, indexed))
+        with contextlib.ExitStack() as stack:
+            wave_pool: ThreadPoolExecutor | None = (
+                stack.enter_context(ThreadPoolExecutor(max_workers=wave_pool_workers))
+                if use_wave_pool
+                else None
+            )
 
+            def _run_one(idx: int, row: Mapping[str, Any]) -> ItemResult:
+                nonlocal completed
+                if stop_event.is_set():
+                    raise _CancelledError()
+                res = self._execute_row(
+                    idx,
+                    row,
+                    check_budget=_check_budget,
+                    limiters=limiters,
+                    stop_event=stop_event,
+                    wave_pool=wave_pool,
+                )
+                with spend_lock:
+                    completed += 1
+                    done = completed
+                if on_progress is not None:
+                    on_progress(done, total)
+                return res
+
+            ordered_items: list[ItemResult | None] = [None] * total
+            if threads == 1 or total <= 1:
+                for idx, row in enumerate(rows):
+                    ordered_items[idx] = _run_one(idx, row)
+            else:
+                row_pool = stack.enter_context(ThreadPoolExecutor(max_workers=threads))
+                futures: dict[Future[ItemResult], int] = {
+                    row_pool.submit(_run_one, idx, row): idx for idx, row in enumerate(rows)
+                }
+                first_error: BaseException | None = None
+                try:
+                    for fut in as_completed(futures):
+                        idx = futures[fut]
+                        try:
+                            ordered_items[idx] = fut.result()
+                        except _CancelledError:
+                            continue
+                        except BaseException as exc:
+                            if first_error is None:
+                                first_error = exc
+                                stop_event.set()
+                                for pending in futures:
+                                    pending.cancel()
+                except BaseException:
+                    stop_event.set()
+                    for pending in futures:
+                        pending.cancel()
+                    raise
+
+                if first_error is not None:
+                    raise first_error
+
+        items = [it for it in ordered_items if it is not None]
         elapsed = time.monotonic() - t0
         return RunResult(
             battery=self.battery,
@@ -432,11 +594,59 @@ class Runner:
             alias_supports_probabilities=alias_probs,
         )
 
+    def _call_backend_group(
+        self,
+        bid: str,
+        be: Backend,
+        state: Mapping[str, Any],
+        state_sha: str,
+        group: list[tuple[QuestionNode, RenderedQuestion]],
+        check_budget: Callable[[float], None],
+        limiter: _BackendLimiter | None,
+        stop_event: threading.Event,
+    ) -> tuple[dict[str, Answer], float | None]:
+        if stop_event.is_set():
+            raise _CancelledError()
+        check_budget(0.0)
+        batch_qs = {node.alias: rq for node, rq in group}
+
+        if limiter is not None:
+            with limiter.acquire(stop_event):
+                result: DecideResult = be.decide(state, batch_qs)
+        else:
+            result = be.decide(state, batch_qs)
+
+        call_cost = result.cost_usd
+        group_answers: dict[str, Answer] = {}
+        cache_entries: list[tuple[str, str, Answer]] = []
+        for node, rq in group:
+            ans = result.answers.get(node.alias, Answer(choice=None))
+            group_answers[node.alias] = ans
+            cache_entries.append((node.question_id, rq.sha, ans))
+
+        if self.cache is not None:
+            self.cache.put_batch(
+                backend_id=bid,
+                state_sha=state_sha,
+                entries=cache_entries,
+                call_cost_usd=call_cost,
+                call_id=uuid.uuid4().hex[:12],
+                usage=result.usage,
+            )
+
+        if call_cost is not None:
+            check_budget(call_cost)
+
+        return group_answers, call_cost
+
     def _execute_row(
         self,
         idx: int,
         row: Mapping[str, Any],
         check_budget: Callable[[float], None],
+        limiters: Mapping[str, _BackendLimiter],
+        stop_event: threading.Event,
+        wave_pool: ThreadPoolExecutor | None,
     ) -> ItemResult:
         state = self.battery.extract_state(row)
         state_sha = canonical_sha(state)
@@ -449,20 +659,20 @@ class Runner:
         cost_usd = 0.0
 
         while active:
+            if stop_event.is_set():
+                raise _CancelledError()
             wave_nodes = _dedupe_wave(active, answered)
             if not wave_nodes:
                 break
             waves += 1
 
-            # Group uncached nodes in this wave by their target backend so each
-            # annotator receives a single batched call for its sibling questions.
             uncached_by_backend: dict[str, tuple[Backend, list[tuple[QuestionNode, RenderedQuestion]]]] = {}
 
             for node in wave_nodes:
                 be = self.backend_for(node)
                 bid = be.cache_identity
                 q = self.index[node.question_id]
-                rq = q.render(self.battery.resolve_params(node, q, row))
+                rq = q.render(self.battery.resolve_params(node, q, row, answered=answered))
                 hit = self.cache.get(bid, state_sha, rq.sha) if self.cache else None
                 if hit is not None:
                     answered[node.alias] = hit
@@ -472,34 +682,51 @@ class Runner:
                         uncached_by_backend[bid] = (be, [])
                     uncached_by_backend[bid][1].append((node, rq))
 
-            for bid, (be, group) in uncached_by_backend.items():
-                check_budget(0.0)
-                batch_qs = {node.alias: rq for node, rq in group}
-                result = be.decide(state, batch_qs)
-                api_calls += 1
-
-                call_cost = result.cost_usd
-                if call_cost is not None:
-                    cost_usd += call_cost
-
-                cache_entries: list[tuple[str, str, Answer]] = []
-                for node, rq in group:
-                    ans = result.answers.get(node.alias, Answer(choice=None))
-                    answered[node.alias] = ans
-                    cache_entries.append((node.question_id, rq.sha, ans))
-
-                if self.cache is not None:
-                    self.cache.put_batch(
-                        backend_id=bid,
-                        state_sha=state_sha,
-                        entries=cache_entries,
-                        call_cost_usd=call_cost,
-                        call_id=uuid.uuid4().hex[:12],
-                        usage=result.usage,
+            if len(uncached_by_backend) == 1 or wave_pool is None:
+                for bid, (be, group) in uncached_by_backend.items():
+                    group_answers, call_cost = self._call_backend_group(
+                        bid,
+                        be,
+                        state,
+                        state_sha,
+                        group,
+                        check_budget=check_budget,
+                        limiter=limiters.get(bid),
+                        stop_event=stop_event,
                     )
-
-                if call_cost is not None:
-                    check_budget(call_cost)
+                    answered.update(group_answers)
+                    api_calls += 1
+                    if call_cost is not None:
+                        cost_usd += call_cost
+            elif len(uncached_by_backend) > 1:
+                # Dispatch distinct backends within the same wave concurrently.
+                sub_futures = [
+                    wave_pool.submit(
+                        self._call_backend_group,
+                        bid,
+                        be,
+                        state,
+                        state_sha,
+                        group,
+                        check_budget,
+                        limiters.get(bid),
+                        stop_event,
+                    )
+                    for bid, (be, group) in uncached_by_backend.items()
+                ]
+                wave_err: BaseException | None = None
+                for fut in sub_futures:
+                    try:
+                        group_answers, call_cost = fut.result()
+                        answered.update(group_answers)
+                        api_calls += 1
+                        if call_cost is not None:
+                            cost_usd += call_cost
+                    except BaseException as exc:
+                        if wave_err is None:
+                            wave_err = exc
+                if wave_err is not None:
+                    raise wave_err
 
             next_active: list[QuestionNode] = []
             for node in wave_nodes:
@@ -540,8 +767,6 @@ def _max_remaining_calls_by_backend(
     backend_for: Callable[[QuestionNode], Backend],
 ) -> dict[str, int]:
     """Upper bound on additional conditional wave calls per backend below uncached parents."""
-    # Level-by-level BFS over all possible child nodes under uncached_parents:
-    # at each depth >= 1, each distinct backend present in that level takes at most 1 call.
     counts: dict[str, int] = {}
     frontier: list[QuestionNode] = [
         child

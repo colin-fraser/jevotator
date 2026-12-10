@@ -1,0 +1,11 @@
+---
+type: json
+fields:
+  ordinary_reading: { type: string, description: "The ordinary or practical reading being downplayed" }
+  grander_reading:  { type: string, description: "The grander or deeper reading replacing it" }
+  phrases:          [string]
+defaults:
+  unit: sentence
+---
+Extract the ordinary reading being downplayed, the grander replacement, and any
+key phrases from `{{unit}}`.

@@ -48,6 +48,10 @@ class MockBackend(Backend):
         return self._supports_probabilities
 
     @property
+    def supported_question_types(self) -> frozenset[str]:
+        return frozenset({"choice", "text", "json"})
+
+    @property
     def default_usd_per_call(self) -> float:
         return self._usd_per_call
 
@@ -71,6 +75,13 @@ class MockBackend(Backend):
                 continue
             if rq.id in self.answers:
                 out[alias] = self._coerce(self.answers[rq.id], rq)
+                continue
+
+            if rq.kind == "text":
+                out[alias] = Answer(text=f"mock:{alias}")
+                continue
+            if rq.kind == "json":
+                out[alias] = Answer(data=_mock_json_for_schema(rq.schema, alias))
                 continue
 
             labels = list(rq.choices.keys())
@@ -108,6 +119,12 @@ class MockBackend(Backend):
     ) -> Answer:
         if isinstance(val, Answer):
             return val
+        if rq.kind == "text":
+            if isinstance(val, str):
+                return Answer(text=val)
+            raise TypeError(f"Unsupported mock answer type for text question: {type(val).__name__}")
+        if rq.kind == "json":
+            return Answer(data=val)
         labels = list(rq.choices.keys())
         if isinstance(val, str):
             return self._from_choice(val, labels)
@@ -121,3 +138,27 @@ class MockBackend(Backend):
                 confidence=conf,
             )
         raise TypeError(f"Unsupported mock answer type: {type(val).__name__}")
+
+
+def _mock_json_for_schema(schema: Mapping[str, Any] | None, name: str) -> Any:
+    if not schema:
+        return {"mock": name}
+    if "enum" in schema and schema["enum"]:
+        return schema["enum"][0]
+    t = schema.get("type")
+    if isinstance(t, list) and t:
+        t = t[0]
+    if t == "object" or "properties" in schema:
+        props = schema.get("properties") or {}
+        return {k: _mock_json_for_schema(v, k) for k, v in props.items()}
+    if t == "array":
+        return []
+    if t == "integer":
+        return 0
+    if t == "number":
+        return 0.0
+    if t == "boolean":
+        return False
+    if t == "null":
+        return None
+    return f"mock:{name}"

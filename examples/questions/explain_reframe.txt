@@ -1,0 +1,7 @@
+---
+type: text
+defaults:
+  unit: sentence
+---
+In one concise sentence, explain what ordinary reading is being downplayed and
+what grander reading replaces it in `{{unit}}`.

@@ -23,6 +23,8 @@ Does `{{unit}}` make an assertion?
 - no: A question, command, greeting, or fragment.
 ```
 
+For free-text or structured JSON questions (supported by `chat` and `mock`), set `type: text` or `type: json` (with `fields:` shorthand or full JSON `schema:`, enforced via the Chat API's `json_schema` response format). Downstream questions can reference earlier answers via `{{answers.<alias>}}` or `{{answers.<alias>.<field>}}`.
+
 ## 2. Compose a battery (`battery.yaml`)
 
 Minimal bare list (sibling questions batch in one call; branches fire conditionally):

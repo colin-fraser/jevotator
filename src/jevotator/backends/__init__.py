@@ -15,13 +15,36 @@ from ..question import RenderedQuestion
 class Answer:
     """Standardized answer returned by any annotator backend for one question."""
 
-    choice: str | None
+    choice: str | None = None
+    text: str | None = None
+    data: Any = None
     probabilities: dict[str, float] | None = None
     confidence: float | None = None
     raw: dict[str, Any] | None = None
 
+    @property
+    def value(self) -> Any:
+        """Primary value (`choice`, `text`, or structured JSON `data`)."""
+        if self.choice is not None:
+            return self.choice
+        if self.text is not None:
+            return self.text
+        return self.data
+
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"choice": self.choice}
+        out: dict[str, Any] = {}
+        if self.data is not None and self.choice is None and self.text is None:
+            out["data"] = self.data
+        elif self.text is not None and self.choice is None:
+            out["text"] = self.text
+            if self.data is not None:
+                out["data"] = self.data
+        else:
+            out["choice"] = self.choice
+            if self.text is not None:
+                out["text"] = self.text
+            if self.data is not None:
+                out["data"] = self.data
         if self.probabilities is not None:
             out["probabilities"] = dict(self.probabilities)
         if self.confidence is not None:
@@ -35,6 +58,8 @@ class Answer:
         probs = data.get("probabilities")
         return cls(
             choice=data.get("choice"),
+            text=data.get("text"),
+            data=data.get("data"),
             probabilities={str(k): float(v) for k, v in probs.items()} if probs is not None else None,
             confidence=float(data["confidence"]) if data.get("confidence") is not None else None,
             raw=data.get("raw"),
@@ -51,7 +76,7 @@ class DecideResult:
 
 
 class Backend(ABC):
-    """Minimal interface for any choice-question annotator backend."""
+    """Minimal interface for any annotator backend."""
 
     name: str = "custom"
 
@@ -64,6 +89,11 @@ class Backend(ABC):
     def supports_probabilities(self) -> bool:
         """Whether this backend returns calibrated per-choice probabilities."""
         return True
+
+    @property
+    def supported_question_types(self) -> frozenset[str]:
+        """Set of question kinds this backend can answer (e.g. {'choice'} or {'choice', 'text'})."""
+        return frozenset({"choice"})
 
     @property
     def default_usd_per_call(self) -> float:

@@ -8,11 +8,25 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .errors import MissingParameterError, QuestionParseError
 from .yaml_utils import load_yaml
 
+QuestionKind = Literal["choice", "text", "json"]
+_VALID_KINDS = {"choice", "text", "json"}
+_FIELD_TYPE_ALIASES = {
+    "str": "string",
+    "string": "string",
+    "int": "integer",
+    "integer": "integer",
+    "float": "number",
+    "number": "number",
+    "bool": "boolean",
+    "boolean": "boolean",
+    "object": "object",
+    "array": "array",
+}
 _CHOICE_RE = re.compile(r"^-\s+([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
 _PARAM_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}")
 _DEFAULT_EXTENSIONS = (".txt", ".q", ".md")
@@ -26,21 +40,25 @@ def canonical_sha(obj: Any) -> str:
 
 @dataclass(frozen=True)
 class RenderedQuestion:
-    """A fully parameterized choice question ready to send to any backend."""
+    """A fully parameterized question ready to send to any backend."""
 
     id: str
     instructions: str
     choices: dict[str, str]
     sha: str
+    kind: QuestionKind = "choice"
+    schema: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
 class Question:
-    """A parsed choice question template from the question DSL."""
+    """A parsed question template from the question DSL (`choice`, `text`, or `json`)."""
 
     id: str
     instructions: str
-    choices: dict[str, str]
+    choices: dict[str, str] = field(default_factory=dict)
+    kind: QuestionKind = "choice"
+    schema: dict[str, Any] | None = None
     defaults: dict[str, Any] = field(default_factory=dict)
     state_keys: tuple[str, ...] | None = None
     description: str | None = None
@@ -55,12 +73,26 @@ class Question:
         """Ordered unique template parameter names referenced by this question."""
         found: list[str] = []
         seen: set[str] = set()
-        for text in (self.instructions, *self.choices.values()):
-            for match in _PARAM_RE.finditer(text):
-                name = match.group(1)
-                if name not in seen:
-                    seen.add(name)
-                    found.append(name)
+
+        def _scan(obj: Any) -> None:
+            if isinstance(obj, str):
+                for match in _PARAM_RE.finditer(obj):
+                    name = match.group(1)
+                    if name not in seen:
+                        seen.add(name)
+                        found.append(name)
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    _scan(v)
+            elif isinstance(obj, list):
+                for item in obj:
+                    _scan(item)
+
+        _scan(self.instructions)
+        for text in self.choices.values():
+            _scan(text)
+        if self.schema is not None:
+            _scan(self.schema)
         return tuple(found)
 
     @property
@@ -88,19 +120,42 @@ class Question:
 
             return _PARAM_RE.sub(_replace, text)
 
+        def _sub_obj(obj: Any) -> Any:
+            if isinstance(obj, str):
+                return _sub(obj)
+            if isinstance(obj, dict):
+                return {k: _sub_obj(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_sub_obj(item) for item in obj]
+            return obj
+
         rendered_instructions = _sub(self.instructions)
         rendered_choices = {label: _sub(desc) for label, desc in self.choices.items()}
-        sha = canonical_sha(
-            {
+        rendered_schema = _sub_obj(self.schema) if self.schema is not None else None
+        if self.kind == "choice":
+            sha_payload: dict[str, Any] = {
                 "instructions": rendered_instructions,
                 "choices": list(rendered_choices.items()),
             }
-        )
+        elif self.kind == "json":
+            sha_payload = {
+                "kind": "json",
+                "instructions": rendered_instructions,
+                "schema": rendered_schema,
+            }
+        else:
+            sha_payload = {
+                "kind": self.kind,
+                "instructions": rendered_instructions,
+            }
+        sha = canonical_sha(sha_payload)
         return RenderedQuestion(
             id=self.id,
             instructions=rendered_instructions,
             choices=rendered_choices,
             sha=sha,
+            kind=self.kind,
+            schema=rendered_schema,
         )
 
 
@@ -155,12 +210,39 @@ def parse_question(
     source_label = str(source_path) if source_path else question_id
     meta, body, line_offset = _split_frontmatter(text, source_label)
 
-    allowed_meta = {"defaults", "state", "description"}
+    allowed_meta = {"type", "schema", "fields", "defaults", "state", "description"}
     unknown_meta = set(meta.keys()) - allowed_meta
     if unknown_meta:
         raise QuestionParseError(
             f"{source_label}: unknown frontmatter key(s): {', '.join(sorted(unknown_meta))}"
         )
+
+    raw_kind = meta.get("type", "choice")
+    if not isinstance(raw_kind, str) or raw_kind.strip().lower() not in _VALID_KINDS:
+        raise QuestionParseError(
+            f"{source_label}: frontmatter 'type' must be one of {sorted(_VALID_KINDS)}, got {raw_kind!r}"
+        )
+    kind: QuestionKind = raw_kind.strip().lower()  # type: ignore[assignment]
+
+    has_schema = "schema" in meta and meta["schema"] is not None
+    has_fields = "fields" in meta and meta["fields"] is not None
+    if (has_schema or has_fields) and kind != "json":
+        raise QuestionParseError(
+            f"{source_label}: 'schema' / 'fields' frontmatter is only valid when type is 'json'"
+        )
+    if has_schema and has_fields:
+        raise QuestionParseError(
+            f"{source_label}: specify either 'schema' or 'fields' in frontmatter, not both"
+        )
+
+    schema: dict[str, Any] | None = None
+    if has_schema:
+        raw_schema = meta["schema"]
+        if not isinstance(raw_schema, dict):
+            raise QuestionParseError(f"{source_label}: frontmatter 'schema' must be a JSON Schema mapping")
+        schema = dict(raw_schema)
+    elif has_fields:
+        schema = _compile_fields_schema(meta["fields"], source_label)
 
     defaults = meta.get("defaults") or {}
     if not isinstance(defaults, dict):
@@ -181,6 +263,22 @@ def parse_question(
     description = meta.get("description")
     if description is not None and not isinstance(description, str):
         raise QuestionParseError(f"{source_label}: frontmatter 'description' must be a string")
+
+    if kind in ("text", "json"):
+        instructions = body.strip()
+        if not instructions:
+            raise QuestionParseError(f"{source_label}: question instructions are empty")
+        return Question(
+            id=question_id,
+            instructions=instructions,
+            choices={},
+            kind=kind,
+            schema=schema,
+            defaults=dict(defaults),
+            state_keys=state_keys,
+            description=description,
+            source_path=source_path,
+        )
 
     instruction_lines: list[str] = []
     choices: dict[str, list[list[str]]] = {}  # label -> list of paragraphs (each a list of lines)
@@ -254,6 +352,61 @@ def parse_question(
         description=description,
         source_path=source_path,
     )
+
+
+def _compile_field_type(spec: Any, source_label: str, field_name: str) -> dict[str, Any]:
+    """Compile a concise `fields:` spec into standard JSON Schema."""
+    if isinstance(spec, str):
+        key = spec.strip().lower()
+        if key not in _FIELD_TYPE_ALIASES:
+            raise QuestionParseError(
+                f"{source_label}: unknown type {spec!r} for field {field_name!r}; "
+                f"expected one of {sorted(_FIELD_TYPE_ALIASES)}"
+            )
+        return {"type": _FIELD_TYPE_ALIASES[key]}
+    if isinstance(spec, list):
+        if len(spec) != 1:
+            raise QuestionParseError(
+                f"{source_label}: array shorthand for field {field_name!r} must have 1 element "
+                f"(e.g. [string]), got {spec!r}"
+            )
+        return {
+            "type": "array",
+            "items": _compile_field_type(spec[0], source_label, f"{field_name}[]"),
+        }
+    if isinstance(spec, dict):
+        if "fields" in spec:
+            sub = _compile_fields_schema(spec["fields"], f"{source_label}.{field_name}")
+            if "description" in spec:
+                sub["description"] = spec["description"]
+            return sub
+        out = dict(spec)
+        if "type" in out and isinstance(out["type"], str):
+            norm = out["type"].strip().lower()
+            if norm in _FIELD_TYPE_ALIASES:
+                out["type"] = _FIELD_TYPE_ALIASES[norm]
+        return out
+    raise QuestionParseError(
+        f"{source_label}: invalid field spec {spec!r} for field {field_name!r}"
+    )
+
+
+def _compile_fields_schema(raw_fields: Any, source_label: str) -> dict[str, Any]:
+    if not isinstance(raw_fields, dict) or not raw_fields:
+        raise QuestionParseError(
+            f"{source_label}: frontmatter 'fields' must be a non-empty mapping of {{field: type}}"
+        )
+    properties: dict[str, Any] = {}
+    for fname, fspec in raw_fields.items():
+        if not isinstance(fname, str) or not fname.strip():
+            raise QuestionParseError(f"{source_label}: field names in 'fields' must be non-empty strings")
+        properties[fname.strip()] = _compile_field_type(fspec, source_label, fname.strip())
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties.keys()),
+        "additionalProperties": False,
+    }
 
 
 class QuestionIndex(Mapping[str, Question]):

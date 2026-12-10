@@ -118,6 +118,10 @@ class ChatBackend(Backend):
         return False
 
     @property
+    def supported_question_types(self) -> frozenset[str]:
+        return frozenset({"choice", "text", "json"})
+
+    @property
     def default_usd_per_call(self) -> float:
         return self._usd_per_call
 
@@ -175,17 +179,59 @@ class ChatBackend(Backend):
             "",
             "### Questions",
         ]
+        has_choice = False
+        has_text = False
+        has_json = False
         for alias, rq in questions.items():
             lines.append("")
             lines.append(f"#### `{alias}`")
             lines.append(rq.instructions)
-            lines.append("Choices:")
-            for label, desc in rq.choices.items():
-                lines.append(f"- `{label}`: {desc}")
+            if rq.kind == "text":
+                has_text = True
+                lines.append("(Respond with a free-text string.)")
+            elif rq.kind == "json":
+                has_json = True
+                if rq.schema is not None:
+                    lines.append("Respond with a JSON value matching this schema:")
+                    lines.append("```json")
+                    lines.append(json.dumps(rq.schema, ensure_ascii=False, indent=2))
+                    lines.append("```")
+                else:
+                    lines.append("(Respond with a valid JSON object.)")
+            else:
+                has_choice = True
+                lines.append("Choices:")
+                for label, desc in rq.choices.items():
+                    lines.append(f"- `{label}`: {desc}")
 
         keys_str = ", ".join(f"`{k}`" for k in questions)
         lines.append("")
-        if self.reasoning:
+        kind_count = int(has_choice) + int(has_text) + int(has_json)
+        if kind_count > 1:
+            parts: list[str] = []
+            if has_choice:
+                if self.reasoning:
+                    parts.append('for choice questions, `{"reason": "...", "choice": "<allowed choice>"}`')
+                else:
+                    parts.append("for choice questions, one of the allowed choice labels")
+            if has_text:
+                parts.append("for free-text questions, a string")
+            if has_json:
+                parts.append("for JSON questions, a JSON value matching the requested schema")
+            lines.append(
+                f"Respond with a single JSON object with keys ({keys_str}): " + "; ".join(parts) + "."
+            )
+        elif has_json:
+            lines.append(
+                f"Respond with a single JSON object mapping each question key ({keys_str}) "
+                f"to a JSON value matching its requested schema."
+            )
+        elif has_text:
+            lines.append(
+                f"Respond with a single JSON object mapping each question key ({keys_str}) "
+                f"to a string response."
+            )
+        elif self.reasoning:
             lines.append(
                 f"Respond with a single JSON object mapping each question key ({keys_str}) "
                 f'to an object `{{"reason": "<brief justification>", "choice": "<allowed choice>"}}`.'
@@ -200,6 +246,17 @@ class ChatBackend(Backend):
     def _build_json_schema(self, questions: Mapping[str, RenderedQuestion]) -> dict[str, Any]:
         properties: dict[str, Any] = {}
         for alias, rq in questions.items():
+            if rq.kind == "text":
+                properties[alias] = {"type": "string"}
+                continue
+            if rq.kind == "json":
+                if rq.schema is None:
+                    raise BackendError(
+                        f"Question {alias!r} has type 'json' without a schema, which cannot be used "
+                        f"with response_format='json_schema'. Add 'schema:'/'fields:' or use response_format='auto'/'json_object'."
+                    )
+                properties[alias] = _strictify_schema(rq.schema)
+                continue
             labels = list(rq.choices.keys())
             if self.reasoning:
                 properties[alias] = {
@@ -277,6 +334,24 @@ class ChatBackend(Backend):
                     f"Chat API response missing key {alias!r}; got keys {sorted(parsed.keys())}"
                 )
             val = parsed[alias]
+            if rq.kind == "text":
+                if isinstance(val, dict) and "text" in val:
+                    raw_text = val["text"]
+                else:
+                    raw_text = val
+                if not isinstance(raw_text, str):
+                    raise BackendError(
+                        f"Chat API returned non-string text {raw_text!r} for free-text question {alias!r}"
+                    )
+                answers[alias] = Answer(text=raw_text.strip())
+                continue
+
+            if rq.kind == "json":
+                if rq.schema is not None:
+                    _validate_json_value(val, rq.schema, path=alias)
+                answers[alias] = Answer(data=val)
+                continue
+
             reason: str | None = None
             if isinstance(val, dict):
                 raw_choice = val.get("choice")
@@ -337,11 +412,13 @@ class ChatBackend(Backend):
         api_key = self._resolve_api_key()
         headers = self._build_headers(api_key)
 
-        modes = (
-            ["json_schema", "json_object", "none"]
-            if self.response_format == "auto"
-            else [self.response_format]
+        has_unconstrained_json = any(
+            rq.kind == "json" and rq.schema is None for rq in questions.values()
         )
+        if self.response_format == "auto":
+            modes = ["json_object", "none"] if has_unconstrained_json else ["json_schema", "json_object", "none"]
+        else:
+            modes = [self.response_format]
 
         last_resp: requests.Response | None = None
         for i, mode in enumerate(modes):
@@ -357,6 +434,85 @@ class ChatBackend(Backend):
 
         assert last_resp is not None
         raise BackendError(f"Chat API error: HTTP {last_resp.status_code}: {last_resp.text[:300]}")
+
+
+def _strictify_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a JSON Schema for OpenAI/OpenRouter strict `json_schema` mode."""
+    out = dict(schema)
+    if out.get("type") == "object" or "properties" in out:
+        props = out.get("properties")
+        if isinstance(props, Mapping):
+            out["properties"] = {
+                k: _strictify_schema(v) if isinstance(v, Mapping) else v
+                for k, v in props.items()
+            }
+            if "required" not in out:
+                out["required"] = list(props.keys())
+        if "additionalProperties" not in out:
+            out["additionalProperties"] = False
+    if "items" in out and isinstance(out["items"], Mapping):
+        out["items"] = _strictify_schema(out["items"])
+    for comb in ("anyOf", "oneOf", "allOf"):
+        if comb in out and isinstance(out[comb], list):
+            out[comb] = [
+                _strictify_schema(s) if isinstance(s, Mapping) else s for s in out[comb]
+            ]
+    return out
+
+
+def _validate_json_value(value: Any, schema: Mapping[str, Any], path: str) -> None:
+    """Lightweight validation of parsed JSON answers against a question's JSON Schema."""
+    expected_type = schema.get("type")
+    if isinstance(expected_type, list):
+        if not any(_matches_json_type(value, t) for t in expected_type):
+            raise BackendError(
+                f"Chat API returned {type(value).__name__} at {path!r}; expected one of {expected_type}"
+            )
+    elif isinstance(expected_type, str):
+        if not _matches_json_type(value, expected_type):
+            raise BackendError(
+                f"Chat API returned {type(value).__name__} at {path!r}; expected JSON type {expected_type!r}"
+            )
+
+    if "enum" in schema and value not in schema["enum"]:
+        raise BackendError(
+            f"Chat API returned {value!r} at {path!r}; expected one of {schema['enum']}"
+        )
+
+    if isinstance(value, dict):
+        required = schema.get("required") or []
+        for req_key in required:
+            if req_key not in value:
+                raise BackendError(
+                    f"Chat API JSON response at {path!r} is missing required field {req_key!r}"
+                )
+        props = schema.get("properties") or {}
+        for k, v in value.items():
+            if k in props and isinstance(props[k], Mapping):
+                _validate_json_value(v, props[k], path=f"{path}.{k}")
+    elif isinstance(value, list):
+        items_schema = schema.get("items")
+        if isinstance(items_schema, Mapping):
+            for i, elem in enumerate(value):
+                _validate_json_value(elem, items_schema, path=f"{path}[{i}]")
+
+
+def _matches_json_type(value: Any, expected: str) -> bool:
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "null":
+        return value is None
+    return True
 
 
 def _is_format_rejection(text: str) -> bool:
