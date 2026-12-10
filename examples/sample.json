@@ -1,0 +1,22 @@
+[
+  {
+    "id": "s1",
+    "preceding_text": "",
+    "sentence": "I trusted my father, though he rarely spoke about the war."
+  },
+  {
+    "id": "s2",
+    "preceding_text": "I trusted my father, though he rarely spoke about the war.",
+    "sentence": "Trust isn't just a feeling; it's the architecture of human connection."
+  },
+  {
+    "id": "s3",
+    "preceding_text": "",
+    "sentence": "Where did you leave the keys?"
+  },
+  {
+    "id": "s4",
+    "preceding_text": "The committee met on Tuesday to review the road repairs.",
+    "sentence": "Most meetings are a waste of time."
+  }
+]

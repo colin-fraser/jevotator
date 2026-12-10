@@ -1,0 +1,16 @@
+name: scope-demo
+backend: jev
+model: typesafe/jev-1.13
+id: id
+state: [preceding_text, sentence]
+params:
+  unit: sentence
+trigger: argmax
+
+questions:
+  - has_assertion:
+      yes:
+        - subject
+        - claim:
+            generic (>= 0.25): contestability
+  - reframe

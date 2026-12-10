@@ -1,0 +1,14 @@
+---
+defaults:
+  unit: sentence
+---
+What kind of general claim is the broadest assertion made in `{{unit}}`: could a
+reasonable reader reject it?
+Read `{{unit}}` as the continuation of `preceding_text`.
+
+- platitude: A general claim that almost any reader would readily accept: a
+  familiar, widely held sentiment or piece of conventional wisdom: e.g.
+  "Kindness matters", "Time heals all wounds".
+- contestable: A general claim that a reasonable reader could reject or argue
+  with: a position, thesis or provocation: e.g. "City centres should ban
+  private cars", "Most meetings are a waste of time".

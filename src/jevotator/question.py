@@ -1,0 +1,313 @@
+"""Question DSL parser, parameter rendering, and question directory index."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .errors import MissingParameterError, QuestionParseError
+from .yaml_utils import load_yaml
+
+_CHOICE_RE = re.compile(r"^-\s+([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
+_PARAM_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}")
+_DEFAULT_EXTENSIONS = (".txt", ".q", ".md")
+
+
+def canonical_sha(obj: Any) -> str:
+    """Short deterministic SHA-256 hex digest over canonical JSON."""
+    payload = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class RenderedQuestion:
+    """A fully parameterized choice question ready to send to any backend."""
+
+    id: str
+    instructions: str
+    choices: dict[str, str]
+    sha: str
+
+
+@dataclass(frozen=True)
+class Question:
+    """A parsed choice question template from the question DSL."""
+
+    id: str
+    instructions: str
+    choices: dict[str, str]
+    defaults: dict[str, Any] = field(default_factory=dict)
+    state_keys: tuple[str, ...] | None = None
+    description: str | None = None
+    source_path: Path | None = None
+
+    @property
+    def choice_names(self) -> tuple[str, ...]:
+        return tuple(self.choices.keys())
+
+    @property
+    def params(self) -> tuple[str, ...]:
+        """Ordered unique template parameter names referenced by this question."""
+        found: list[str] = []
+        seen: set[str] = set()
+        for text in (self.instructions, *self.choices.values()):
+            for match in _PARAM_RE.finditer(text):
+                name = match.group(1)
+                if name not in seen:
+                    seen.add(name)
+                    found.append(name)
+        return tuple(found)
+
+    @property
+    def required_params(self) -> tuple[str, ...]:
+        """Template parameters that have no default value."""
+        return tuple(p for p in self.params if p not in self.defaults)
+
+    def render(self, values: Mapping[str, Any] | None = None) -> RenderedQuestion:
+        """Substitute {{param}} placeholders and compute a content hash."""
+        merged: dict[str, Any] = dict(self.defaults)
+        if values:
+            for k, v in values.items():
+                if v is not None:
+                    merged[k] = v
+
+        def _sub(text: str) -> str:
+            def _replace(match: re.Match[str]) -> str:
+                key = match.group(1)
+                if key not in merged or merged[key] is None:
+                    raise MissingParameterError(
+                        f"Question {self.id!r} requires parameter {key!r}, "
+                        f"which was not provided by the input row, battery params, or question defaults."
+                    )
+                return str(merged[key])
+
+            return _PARAM_RE.sub(_replace, text)
+
+        rendered_instructions = _sub(self.instructions)
+        rendered_choices = {label: _sub(desc) for label, desc in self.choices.items()}
+        sha = canonical_sha(
+            {
+                "instructions": rendered_instructions,
+                "choices": list(rendered_choices.items()),
+            }
+        )
+        return RenderedQuestion(
+            id=self.id,
+            instructions=rendered_instructions,
+            choices=rendered_choices,
+            sha=sha,
+        )
+
+
+def _split_frontmatter(text: str, source_label: str) -> tuple[dict[str, Any], str, int]:
+    """Split optional leading YAML frontmatter (`--- ... ---`) from body text."""
+    text = text.lstrip("\ufeff")
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text, 0
+
+    end_idx: int | None = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx is None:
+        raise QuestionParseError(
+            f"{source_label}: opening '---' frontmatter delimiter has no closing '---'"
+        )
+
+    raw_meta = "\n".join(lines[1:end_idx])
+    meta = load_yaml(raw_meta) if raw_meta.strip() else {}
+    if meta is None:
+        meta = {}
+    if not isinstance(meta, dict):
+        raise QuestionParseError(f"{source_label}: frontmatter must be a YAML mapping")
+
+    body = "\n".join(lines[end_idx + 1 :])
+    return meta, body, end_idx + 1
+
+
+def parse_question(
+    text: str,
+    question_id: str,
+    source_path: Path | None = None,
+) -> Question:
+    """Parse a question text file into a Question object.
+
+    Format:
+        Optional YAML frontmatter (`--- ... ---`) supporting:
+          - defaults: {param: value}
+          - state: [field1, field2]
+          - description: "..."
+
+        Body:
+          Instruction text (one or more lines/paragraphs)
+
+          - choice_a: Description of choice A, optionally wrapping
+            across indented continuation lines.
+          - choice_b: Description of choice B.
+    """
+    source_label = str(source_path) if source_path else question_id
+    meta, body, line_offset = _split_frontmatter(text, source_label)
+
+    allowed_meta = {"defaults", "state", "description"}
+    unknown_meta = set(meta.keys()) - allowed_meta
+    if unknown_meta:
+        raise QuestionParseError(
+            f"{source_label}: unknown frontmatter key(s): {', '.join(sorted(unknown_meta))}"
+        )
+
+    defaults = meta.get("defaults") or {}
+    if not isinstance(defaults, dict):
+        raise QuestionParseError(f"{source_label}: frontmatter 'defaults' must be a mapping")
+
+    state_raw = meta.get("state")
+    state_keys: tuple[str, ...] | None = None
+    if state_raw is not None:
+        if isinstance(state_raw, str):
+            state_keys = tuple(s.strip() for s in state_raw.split(",") if s.strip())
+        elif isinstance(state_raw, list) and all(isinstance(s, str) for s in state_raw):
+            state_keys = tuple(state_raw)
+        else:
+            raise QuestionParseError(
+                f"{source_label}: frontmatter 'state' must be a list of field names"
+            )
+
+    description = meta.get("description")
+    if description is not None and not isinstance(description, str):
+        raise QuestionParseError(f"{source_label}: frontmatter 'description' must be a string")
+
+    instruction_lines: list[str] = []
+    choices: dict[str, list[list[str]]] = {}  # label -> list of paragraphs (each a list of lines)
+    current_label: str | None = None
+    pending_blank = False
+
+    for idx, raw_line in enumerate(body.splitlines(), start=1 + line_offset):
+        stripped = raw_line.strip()
+        choice_match = _CHOICE_RE.match(raw_line)
+
+        if choice_match:
+            label = choice_match.group(1)
+            rest = choice_match.group(2).strip()
+            if label in choices:
+                raise QuestionParseError(
+                    f"{source_label}:{idx}: duplicate choice label {label!r}"
+                )
+            current_label = label
+            choices[label] = [[rest]] if rest else [[]]
+            pending_blank = False
+            continue
+
+        if current_label is None:
+            instruction_lines.append(raw_line)
+            continue
+
+        # Inside choice definitions
+        if not stripped:
+            pending_blank = True
+            continue
+
+        if raw_line[0] in (" ", "\t"):
+            paras = choices[current_label]
+            if pending_blank and paras[-1]:
+                paras.append([stripped])
+            else:
+                paras[-1].append(stripped)
+            pending_blank = False
+            continue
+
+        raise QuestionParseError(
+            f"{source_label}:{idx}: unexpected unindented line after choices started. "
+            f"Indent continuation lines or start a new choice with '- label: ...'"
+        )
+
+    instructions = "\n".join(instruction_lines).strip()
+    if not instructions:
+        raise QuestionParseError(f"{source_label}: question instructions are empty")
+
+    if len(choices) < 2:
+        raise QuestionParseError(
+            f"{source_label}: a choice question must define at least 2 choices "
+            f"(found {len(choices)})"
+        )
+
+    rendered_choices: dict[str, str] = {}
+    for label, paras in choices.items():
+        joined = "\n\n".join(" ".join(p) for p in paras if p).strip()
+        if not joined:
+            raise QuestionParseError(
+                f"{source_label}: choice {label!r} has an empty description"
+            )
+        rendered_choices[label] = joined
+
+    return Question(
+        id=question_id,
+        instructions=instructions,
+        choices=rendered_choices,
+        defaults=dict(defaults),
+        state_keys=state_keys,
+        description=description,
+        source_path=source_path,
+    )
+
+
+class QuestionIndex(Mapping[str, Question]):
+    """In-memory index of Question definitions loaded from a directory or dict."""
+
+    def __init__(self, questions: Mapping[str, Question] | None = None) -> None:
+        self._questions: dict[str, Question] = dict(questions) if questions else {}
+
+    @classmethod
+    def from_dir(
+        cls,
+        directory: str | Path,
+        extensions: tuple[str, ...] = _DEFAULT_EXTENSIONS,
+    ) -> QuestionIndex:
+        root = Path(directory)
+        if not root.exists():
+            raise FileNotFoundError(f"Questions directory does not exist: {root}")
+        if not root.is_dir():
+            raise NotADirectoryError(f"Questions path is not a directory: {root}")
+
+        ext_set = {e.lower() for e in extensions}
+        loaded: dict[str, Question] = {}
+
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            if path.name.lower() == "readme.md":
+                continue
+            if path.suffix.lower() not in ext_set:
+                continue
+
+            qid = rel.with_suffix("").as_posix()
+            if qid in loaded:
+                raise QuestionParseError(
+                    f"Duplicate question ID {qid!r} from {loaded[qid].source_path} and {path}"
+                )
+            loaded[qid] = parse_question(path.read_text(encoding="utf-8"), qid, source_path=path)
+
+        return cls(loaded)
+
+    def register(self, question: Question) -> None:
+        self._questions[question.id] = question
+
+    def __getitem__(self, key: str) -> Question:
+        return self._questions[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._questions)
+
+    def __len__(self) -> int:
+        return len(self._questions)
+
+    def __repr__(self) -> str:
+        return f"QuestionIndex({sorted(self._questions.keys())!r})"

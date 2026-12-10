@@ -1,0 +1,31 @@
+# Hybrid multi-annotator battery:
+# Fast Jev screens sentences with calibrated probabilities;
+# only borderline/generic claims escalate to a Chat LLM with reasoning enabled.
+
+name: hybrid-scope
+id: id
+state: [preceding_text, sentence]
+params:
+  unit: sentence
+
+annotators:
+  fast:
+    backend: jev
+    model: typesafe/jev-1.13
+  judge:
+    backend: chat
+    model: openai/gpt-4.1-mini
+    temperature: 0.0
+    reasoning: true
+
+default_annotator: fast
+
+questions:
+  - has_assertion:
+      yes:
+        - subject
+        - claim:
+            generic (>= 0.25):
+              question: contestability
+              annotator: judge
+  - reframe

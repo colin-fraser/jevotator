@@ -1,0 +1,19 @@
+---
+defaults:
+  unit: sentence
+---
+Does `{{unit}}` say what something is or means by replacing another reading of
+its nature or meaning? If so, is the new reading grander (escalating), of
+similar scale (lateral), or smaller and plainer (descending)?
+Read `{{unit}}` as the continuation of `preceding_text`.
+
+- escalating: Belittles one reading as small, ordinary or merely practical,
+  then replaces it with something grander or deeper: e.g. "Running isn't just
+  exercise; it's meditation".
+- lateral: Replaces one reading of what something is or means with a different
+  reading of similar scale: e.g. "The problem isn't the budget; it's the
+  schedule".
+- descending: Deflates a grand, flattering or idealised reading into a smaller,
+  plainer or harsher one: e.g. "Genius isn't a gift; it's mostly practice".
+- none: Does not replace one reading of a thing's nature or meaning with
+  another.

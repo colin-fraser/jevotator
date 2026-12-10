@@ -1,0 +1,554 @@
+"""Battery YAML parser, question-tree representation, and static validator."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .errors import BatteryValidationError, TriggerParseError
+from .question import Question, QuestionIndex, canonical_sha
+from .trigger import Trigger, parse_default_trigger, parse_trigger
+from .yaml_utils import load_yaml
+
+_ALLOWED_BATTERY_KEYS = {
+    "name",
+    "backend",
+    "model",
+    "backend_config",
+    "annotators",
+    "default_annotator",
+    "id",
+    "state",
+    "params",
+    "trigger",
+    "questions",
+}
+_ALLOWED_NODE_KEYS = {
+    "question",
+    "as",
+    "with",
+    "then",
+    "annotator",
+    "backend",
+    "model",
+    "backend_config",
+}
+_ANNOTATOR_SPEC_KEYS = {"backend", "model", "backend_config"}
+
+
+@dataclass(frozen=True)
+class AnnotatorSpec:
+    """Configuration identifying a backend instance (backend name + model + extra kwargs)."""
+
+    backend: str = "jev"
+    model: str | None = None
+    backend_config: dict[str, Any] = field(default_factory=dict)
+
+    def key(self) -> tuple[str, str | None, str]:
+        """Hashable identity key for deduplicating backend instances."""
+        return (self.backend.strip().lower(), self.model, canonical_sha(self.backend_config))
+
+
+@dataclass(frozen=True)
+class Branch:
+    """Conditional follow-up questions attached to a parent QuestionNode."""
+
+    trigger: Trigger
+    children: tuple[QuestionNode, ...]
+
+
+@dataclass(frozen=True)
+class QuestionNode:
+    """One question invocation inside a battery tree."""
+
+    question_id: str
+    alias: str
+    with_params: dict[str, Any] = field(default_factory=dict)
+    branches: tuple[Branch, ...] = ()
+    annotator: str | None = None
+    backend: str | None = None
+    model: str | None = None
+    backend_config: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Battery:
+    """A config-defined annotation battery (question tree + execution settings)."""
+
+    name: str
+    roots: tuple[QuestionNode, ...]
+    backend: str = "jev"
+    model: str | None = None
+    backend_config: dict[str, Any] = field(default_factory=dict)
+    annotators: dict[str, AnnotatorSpec] = field(default_factory=dict)
+    default_annotator: str | None = None
+    id_col: str | None = None
+    state_cols: tuple[str, ...] | None = None
+    params: dict[str, Any] = field(default_factory=dict)
+    default_trigger: str = "argmax"
+    source_path: Path | None = None
+
+    @classmethod
+    def from_yaml(
+        cls,
+        source: str | Path,
+        name: str | None = None,
+    ) -> Battery:
+        """Load a Battery from a YAML file path."""
+        path = Path(source)
+        text = path.read_text(encoding="utf-8")
+        return cls.from_yaml_str(text, name=name or path.stem, source_path=path)
+
+    @classmethod
+    def from_yaml_str(
+        cls,
+        text: str,
+        name: str = "battery",
+        source_path: Path | None = None,
+    ) -> Battery:
+        """Parse a Battery from a YAML string."""
+        data = load_yaml(text)
+        return cls.from_dict(data, name=name, source_path=source_path)
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Any,
+        name: str = "battery",
+        source_path: Path | None = None,
+    ) -> Battery:
+        """Build a Battery from a decoded YAML structure (list or mapping)."""
+        if isinstance(data, list):
+            default_trigger = "argmax"
+            roots = _parse_node_list(data, default_trigger=default_trigger, ctx="root")
+            return cls(
+                name=name,
+                roots=roots,
+                source_path=source_path,
+            )
+
+        if not isinstance(data, dict):
+            raise BatteryValidationError(
+                f"Battery YAML must be a list of questions or a mapping, got {type(data).__name__}"
+            )
+
+        unknown = set(data.keys()) - _ALLOWED_BATTERY_KEYS
+        if unknown:
+            raise BatteryValidationError(
+                f"Unknown top-level battery key(s): {', '.join(sorted(unknown))}"
+            )
+
+        if "questions" not in data:
+            raise BatteryValidationError("Battery mapping must contain a 'questions' list")
+
+        b_name = str(data.get("name") or name)
+        backend = str(data.get("backend") or "jev")
+        model = str(data["model"]) if data.get("model") is not None else None
+
+        backend_config = data.get("backend_config") or {}
+        if not isinstance(backend_config, dict):
+            raise BatteryValidationError("'backend_config' must be a mapping")
+
+        annotators = _parse_annotators(data.get("annotators"))
+        default_annotator = (
+            str(data["default_annotator"]) if data.get("default_annotator") is not None else None
+        )
+
+        id_col = str(data["id"]) if data.get("id") is not None else None
+
+        state_raw = data.get("state")
+        state_cols: tuple[str, ...] | None = None
+        if state_raw is not None:
+            if isinstance(state_raw, str):
+                state_cols = tuple(s.strip() for s in state_raw.split(",") if s.strip())
+            elif isinstance(state_raw, list) and all(isinstance(s, str) for s in state_raw):
+                state_cols = tuple(state_raw)
+            else:
+                raise BatteryValidationError("'state' must be a list of column/field names")
+
+        params = data.get("params") or {}
+        if not isinstance(params, dict):
+            raise BatteryValidationError("'params' must be a mapping")
+
+        default_trigger = str(data.get("trigger") or "argmax")
+        try:
+            parse_default_trigger(default_trigger)
+        except TriggerParseError as exc:
+            raise BatteryValidationError(f"Invalid battery 'trigger': {exc}") from exc
+
+        roots = _parse_node_list(data["questions"], default_trigger=default_trigger, ctx="questions")
+        return cls(
+            name=b_name,
+            roots=roots,
+            backend=backend,
+            model=model,
+            backend_config=dict(backend_config),
+            annotators=annotators,
+            default_annotator=default_annotator,
+            id_col=id_col,
+            state_cols=state_cols,
+            params=dict(params),
+            default_trigger=default_trigger,
+            source_path=source_path,
+        )
+
+    def default_spec(self) -> AnnotatorSpec:
+        """Resolve the battery's default AnnotatorSpec."""
+        if self.default_annotator is not None:
+            if self.default_annotator not in self.annotators:
+                raise BatteryValidationError(
+                    f"default_annotator {self.default_annotator!r} is not defined in 'annotators' "
+                    f"(available: {sorted(self.annotators.keys())})."
+                )
+            return self.annotators[self.default_annotator]
+        return AnnotatorSpec(
+            backend=self.backend,
+            model=self.model,
+            backend_config=dict(self.backend_config),
+        )
+
+    def resolve_annotator(self, node: QuestionNode) -> AnnotatorSpec:
+        """Resolve the effective AnnotatorSpec for a QuestionNode."""
+        if node.annotator is not None:
+            if node.annotator not in self.annotators:
+                raise BatteryValidationError(
+                    f"Question {node.alias!r} references unknown annotator {node.annotator!r}; "
+                    f"defined annotators: {sorted(self.annotators.keys())}."
+                )
+            base = self.annotators[node.annotator]
+        else:
+            base = self.default_spec()
+
+        if node.backend is None and node.model is None and not node.backend_config:
+            return base
+
+        switching_backend = (
+            node.backend is not None and node.backend.strip().lower() != base.backend.strip().lower()
+        )
+        eff_backend = node.backend if node.backend is not None else base.backend
+        if switching_backend:
+            eff_model = node.model
+            eff_config = dict(node.backend_config)
+        else:
+            eff_model = node.model if node.model is not None else base.model
+            eff_config = {**base.backend_config, **node.backend_config}
+
+        return AnnotatorSpec(
+            backend=eff_backend,
+            model=eff_model,
+            backend_config=eff_config,
+        )
+
+    def all_nodes(self) -> list[QuestionNode]:
+        """All QuestionNodes in depth-first traversal order."""
+        out: list[QuestionNode] = []
+
+        def _walk(nodes: tuple[QuestionNode, ...]) -> None:
+            for node in nodes:
+                out.append(node)
+                for br in node.branches:
+                    _walk(br.children)
+
+        _walk(self.roots)
+        return out
+
+    def unique_aliases(self) -> list[tuple[str, str]]:
+        """Ordered unique (alias, question_id) pairs across the entire battery."""
+        out: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for node in self.all_nodes():
+            if node.alias not in seen:
+                seen.add(node.alias)
+                out.append((node.alias, node.question_id))
+        return out
+
+    def extract_state(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        """Build the state mapping sent to an annotator backend for one input row."""
+        if self.state_cols is not None:
+            missing = [c for c in self.state_cols if c not in row]
+            if missing:
+                raise BatteryValidationError(
+                    f"Input row is missing declared state column(s): {', '.join(missing)}"
+                )
+            return {c: row[c] for c in self.state_cols}
+        return {k: v for k, v in row.items() if k != self.id_col}
+
+    def resolve_params(
+        self,
+        node: QuestionNode,
+        question: Question,
+        row: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Merge parameter values with precedence: question defaults < battery params < row < node with."""
+        merged: dict[str, Any] = dict(question.defaults)
+        merged.update(self.params)
+        merged.update(row)
+        merged.update(node.with_params)
+        return merged
+
+    def validate(
+        self,
+        index: QuestionIndex,
+        input_columns: Collection[str] | None = None,
+        supports_probabilities: bool | Callable[[QuestionNode], bool] = True,
+        backend_name: str | Callable[[QuestionNode], str] | None = None,
+    ) -> list[str]:
+        """Validate this battery against a QuestionIndex and optional input column set.
+
+        Raises BatteryValidationError on errors. Returns a list of non-fatal warnings (if any).
+        """
+        errors: list[str] = []
+        warnings: list[str] = []
+
+        if not self.roots:
+            errors.append("Battery has no questions.")
+
+        if self.default_annotator is not None and self.default_annotator not in self.annotators:
+            errors.append(
+                f"default_annotator {self.default_annotator!r} is not defined in 'annotators' "
+                f"(available: {sorted(self.annotators.keys())})."
+            )
+
+        seen_aliases: dict[str, tuple[str, dict[str, Any], tuple[str, str | None, str] | None]] = {}
+        input_col_set = set(input_columns) if input_columns is not None else None
+
+        if input_col_set is not None:
+            if self.id_col is not None and self.id_col not in input_col_set:
+                errors.append(
+                    f"Declared id column {self.id_col!r} not found in input columns "
+                    f"({sorted(input_col_set)})."
+                )
+            if self.state_cols is not None:
+                missing_state = [c for c in self.state_cols if c not in input_col_set]
+                if missing_state:
+                    errors.append(
+                        f"Declared state column(s) {missing_state} not found in input columns "
+                        f"({sorted(input_col_set)})."
+                    )
+
+        def _check(node: QuestionNode, ancestors: tuple[str, ...]) -> None:
+            if node.alias in ancestors:
+                errors.append(
+                    f"Question alias {node.alias!r} appears inside its own branch "
+                    f"(path: {' -> '.join((*ancestors, node.alias))})."
+                )
+
+            spec: AnnotatorSpec | None = None
+            try:
+                spec = self.resolve_annotator(node)
+            except BatteryValidationError as exc:
+                errors.append(str(exc))
+
+            prev = seen_aliases.get(node.alias)
+            sig = (node.question_id, node.with_params, spec.key() if spec else None)
+            if prev is not None and prev != sig:
+                errors.append(
+                    f"Duplicate alias {node.alias!r} used with conflicting question/params/annotator. "
+                    f"Use 'as:' to give one a distinct alias."
+                )
+            else:
+                seen_aliases[node.alias] = sig
+
+            if node.question_id not in index:
+                errors.append(
+                    f"Unknown question {node.question_id!r} (referenced as {node.alias!r}). "
+                    f"Available: {', '.join(sorted(index.keys())) or '(none)'}"
+                )
+                return
+
+            q = index[node.question_id]
+
+            if input_col_set is not None:
+                available = set(q.defaults) | set(self.params) | input_col_set | set(node.with_params)
+                missing_p = [p for p in q.params if p not in available]
+                if missing_p:
+                    errors.append(
+                        f"Question {node.question_id!r} (alias {node.alias!r}) requires parameter(s) "
+                        f"{missing_p}, not provided by input columns, battery params, node 'with', or defaults."
+                    )
+
+            node_supports_probs = (
+                supports_probabilities(node)
+                if callable(supports_probabilities)
+                else bool(supports_probabilities)
+            )
+            if callable(backend_name):
+                active_backend = backend_name(node)
+            elif backend_name is not None:
+                active_backend = backend_name
+            elif spec is not None:
+                active_backend = spec.backend
+            else:
+                active_backend = self.backend
+
+            valid_choices = set(q.choices.keys())
+            for br in node.branches:
+                bad_labels = sorted(br.trigger.referenced_labels - valid_choices)
+                if bad_labels:
+                    errors.append(
+                        f"Branch {br.trigger.raw!r} on question {node.question_id!r} references "
+                        f"unknown choice(s) {bad_labels}; valid choices are {list(q.choices.keys())}."
+                    )
+                if br.trigger.uses_probability and not node_supports_probs:
+                    errors.append(
+                        f"Branch {br.trigger.raw!r} on question {node.question_id!r} uses a "
+                        f"probability threshold, but backend {active_backend!r} does not provide probabilities."
+                    )
+                for child in br.children:
+                    _check(child, (*ancestors, node.alias))
+
+        for root in self.roots:
+            _check(root, ())
+
+        if errors:
+            bullet_list = "\n  - ".join(errors)
+            raise BatteryValidationError(f"Battery {self.name!r} failed validation:\n  - {bullet_list}")
+
+        return warnings
+
+
+def _parse_annotators(raw: Any) -> dict[str, AnnotatorSpec]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise BatteryValidationError("'annotators' must be a mapping of {name: {backend, model, ...}}")
+    out: dict[str, AnnotatorSpec] = {}
+    for name, cfg in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise BatteryValidationError("Annotator name in 'annotators' must be a non-empty string")
+        if isinstance(cfg, str):
+            # Shorthand: `fast: jev`
+            out[name.strip()] = AnnotatorSpec(backend=cfg.strip())
+            continue
+        if not isinstance(cfg, dict):
+            raise BatteryValidationError(
+                f"Annotator {name!r} must be a mapping (or backend name string), got {type(cfg).__name__}"
+            )
+        backend = cfg.get("backend")
+        if not isinstance(backend, str) or not backend.strip():
+            raise BatteryValidationError(f"Annotator {name!r} must specify a 'backend' string")
+        model = str(cfg["model"]) if cfg.get("model") is not None else None
+        extra_cfg = dict(cfg.get("backend_config") or {})
+        if not isinstance(cfg.get("backend_config") or {}, dict):
+            raise BatteryValidationError(f"Annotator {name!r}.backend_config must be a mapping")
+        # Any additional keys (e.g. `temperature`, `reasoning`, `url`) are forwarded as backend_config
+        # so annotator definitions stay concise and ergonomic.
+        for k, v in cfg.items():
+            if k not in _ANNOTATOR_SPEC_KEYS:
+                extra_cfg[k] = v
+        out[name.strip()] = AnnotatorSpec(
+            backend=backend.strip(),
+            model=model,
+            backend_config=extra_cfg,
+        )
+    return out
+
+
+def _parse_node_list(items: Any, default_trigger: str, ctx: str) -> tuple[QuestionNode, ...]:
+    if not isinstance(items, list):
+        raise BatteryValidationError(f"{ctx}: expected a list of questions, got {type(items).__name__}")
+    return tuple(_parse_node(item, default_trigger=default_trigger, ctx=f"{ctx}[{i}]") for i, item in enumerate(items))
+
+
+def _parse_branch_target(target: Any, default_trigger: str, ctx: str) -> tuple[QuestionNode, ...]:
+    if target is None:
+        raise BatteryValidationError(f"{ctx}: branch target cannot be empty")
+    if isinstance(target, list):
+        if not target:
+            raise BatteryValidationError(f"{ctx}: branch target list cannot be empty")
+        return _parse_node_list(target, default_trigger=default_trigger, ctx=ctx)
+    return (_parse_node(target, default_trigger=default_trigger, ctx=ctx),)
+
+
+def _parse_branches(raw_branches: Any, default_trigger: str, ctx: str) -> tuple[Branch, ...]:
+    if raw_branches is None:
+        return ()
+    if not isinstance(raw_branches, dict):
+        raise BatteryValidationError(
+            f"{ctx}: branch map must be a mapping of {{answer_trigger: follow_up}}, "
+            f"got {type(raw_branches).__name__}"
+        )
+    branches: list[Branch] = []
+    for raw_expr, target in raw_branches.items():
+        try:
+            trig = parse_trigger(raw_expr, default=default_trigger)
+        except TriggerParseError as exc:
+            raise BatteryValidationError(f"{ctx}: invalid branch trigger {raw_expr!r}: {exc}") from exc
+        children = _parse_branch_target(target, default_trigger=default_trigger, ctx=f"{ctx}.{trig.raw}")
+        branches.append(Branch(trigger=trig, children=children))
+    return tuple(branches)
+
+
+def _parse_node(item: Any, default_trigger: str, ctx: str) -> QuestionNode:
+    if isinstance(item, str):
+        qid = item.strip()
+        if not qid:
+            raise BatteryValidationError(f"{ctx}: question name cannot be empty")
+        return QuestionNode(question_id=qid, alias=qid)
+
+    if not isinstance(item, dict) or not item:
+        raise BatteryValidationError(
+            f"{ctx}: expected a question name or mapping, got {type(item).__name__}"
+        )
+
+    # Explicit object node: {question: ..., as: ..., with: ..., then: ..., annotator/backend/model/backend_config}
+    if "question" in item:
+        unknown = set(item.keys()) - _ALLOWED_NODE_KEYS
+        if unknown:
+            raise BatteryValidationError(
+                f"{ctx}: unknown question node key(s): {', '.join(sorted(unknown))}"
+            )
+        qid = item["question"]
+        if not isinstance(qid, str) or not qid.strip():
+            raise BatteryValidationError(f"{ctx}.question: must be a non-empty string")
+        qid = qid.strip()
+        alias = item.get("as", qid)
+        if not isinstance(alias, str) or not alias.strip():
+            raise BatteryValidationError(f"{ctx}.as: must be a non-empty string")
+        alias = alias.strip()
+
+        with_params = item.get("with") or {}
+        if not isinstance(with_params, dict):
+            raise BatteryValidationError(f"{ctx}.with: must be a mapping")
+
+        annotator = item.get("annotator")
+        if annotator is not None and (not isinstance(annotator, str) or not annotator.strip()):
+            raise BatteryValidationError(f"{ctx}.annotator: must be a non-empty string")
+
+        node_backend = item.get("backend")
+        if node_backend is not None and (not isinstance(node_backend, str) or not node_backend.strip()):
+            raise BatteryValidationError(f"{ctx}.backend: must be a non-empty string")
+
+        node_model = str(item["model"]) if item.get("model") is not None else None
+
+        node_backend_config = item.get("backend_config") or {}
+        if not isinstance(node_backend_config, dict):
+            raise BatteryValidationError(f"{ctx}.backend_config: must be a mapping")
+
+        branches = _parse_branches(item.get("then"), default_trigger=default_trigger, ctx=f"{ctx}({alias})")
+        return QuestionNode(
+            question_id=qid,
+            alias=alias,
+            with_params=dict(with_params),
+            branches=branches,
+            annotator=annotator.strip() if annotator is not None else None,
+            backend=node_backend.strip() if node_backend is not None else None,
+            model=node_model,
+            backend_config=dict(node_backend_config),
+        )
+
+    # Shorthand branching node: { q2: { a1: q3, ... } }
+    if len(item) != 1:
+        raise BatteryValidationError(
+            f"{ctx}: shorthand question mapping must have exactly one key (the question name), "
+            f"got {list(item.keys())}. Use explicit '{{question: ..., then: ...}}' for extra options."
+        )
+
+    (raw_qid, raw_branches), = item.items()
+    if not isinstance(raw_qid, str) or not raw_qid.strip():
+        raise BatteryValidationError(f"{ctx}: question name must be a non-empty string")
+    qid = raw_qid.strip()
+    branches = _parse_branches(raw_branches, default_trigger=default_trigger, ctx=f"{ctx}({qid})")
+    return QuestionNode(question_id=qid, alias=qid, branches=branches)

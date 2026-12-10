@@ -1,0 +1,11 @@
+# Minimal bare-list battery syntax:
+# Wave 1 asks has_assertion + reframe in a single call.
+# If has_assertion == yes, Wave 2 asks subject + claim.
+# If claim == generic, Wave 3 asks contestability.
+
+- has_assertion:
+    yes:
+      - subject
+      - claim:
+          generic: contestability
+- reframe

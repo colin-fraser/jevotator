@@ -1,0 +1,11 @@
+---
+defaults:
+  unit: sentence
+---
+Does `{{unit}}` make an assertion (a factual, evaluative, or general claim)?
+Read `{{unit}}` as the continuation of `preceding_text`.
+
+- yes: The {{unit}} states something that can be true, false, or held as a view:
+  e.g. "I trusted my father", "Trust is essential".
+- no: The {{unit}} makes no assertion (a question, command, greeting, heading,
+  or fragment with no claim).

@@ -1,0 +1,17 @@
+---
+defaults:
+  unit: sentence
+---
+What kind of claim is the broadest assertion made in `{{unit}}`?
+Read `{{unit}}` as the continuation of `preceding_text`.
+
+- episodic: Says what happened, or how things were, on a particular occasion or
+  over a particular period, including temporary states: e.g. "I trusted my
+  father", "It rained all week".
+- stative: States a lasting property of particular, identifiable individuals:
+  e.g. "John is six feet tall", "The house on Elm Road has three bedrooms".
+- habitual: Says what particular individuals regularly do or did: e.g. "My
+  father drank every evening", "She always took the early bus".
+- generic: Says what holds in general, of kinds or ideas, not of any particular
+  occasion or individual: e.g. "Children tend to trust their parents", "Trust
+  is of paramount importance".

@@ -1,0 +1,17 @@
+---
+defaults:
+  unit: sentence
+---
+What is the broadest assertion made in `{{unit}}` said of: what is its predicate about?
+Read `{{unit}}` as the continuation of `preceding_text`.
+
+- particular: The predicate is said of particular, identifiable people, things,
+  places, times or events: e.g. "I trusted my father", "The bridge on Mill
+  Street closed in May".
+- kind: The predicate is said of a kind or class of people, animals or things
+  in general (not of an abstract idea): e.g. "Children tend to trust their
+  parents", "Cats sleep most of the day".
+- abstraction: The predicate is said of an abstract idea, quality or condition
+  as such, even when people are mentioned elsewhere in the {{unit}}: e.g.
+  "Trust is important to most children", "Connection is the foundation of
+  resilience".
