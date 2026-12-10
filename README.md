@@ -12,7 +12,7 @@ pip install -e .
 
 Put many questions in a single readable Markdown file (`## <id>` sections—see [examples/questions.md](examples/questions.md)) or one question per file in a `questions/` directory. Supports `{{param}}` slots, optional YAML frontmatter for shared defaults, and choice labels with optional `**bold**` or `` `code` `` styling:
 
-```markdown
+````markdown
 ---
 defaults:
   unit: sentence
@@ -29,9 +29,20 @@ Does `{{unit}}` make an assertion?
 ## explain_reframe [text]
 
 In one sentence, explain the rhetorical move in `{{unit}}`.
+
+## extract_reframe [json]
+
+```yaml
+fields:
+  ordinary_reading: { type: string, description: "Ordinary reading being downplayed" }
+  grander_reading:  { type: string, description: "Grander reading replacing it" }
+  phrases:          [string]
 ```
 
-For structured JSON questions (supported by `chat` and `mock`), use `[json]` / `type: json` with a `fields:` shorthand or full JSON `schema:` (enforced via the Chat API's `json_schema` response format). Downstream questions can reference earlier answers via `{{answers.<alias>}}` or `{{answers.<alias>.<field>}}`.
+Extract the ordinary reading, grander replacement, and key phrases from `{{unit}}`.
+````
+
+`[text]` and `[json]` questions work with `chat` and `mock` (`[json]` also accepts a full JSON `schema:` and enforces it via the Chat API's `json_schema` response format). Downstream questions can reference earlier answers via `{{answers.<alias>}}` or `{{answers.<alias>.<field>}}`.
 
 ## 2. Compose a battery (`battery.yaml`)
 
