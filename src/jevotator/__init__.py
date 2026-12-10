@@ -36,7 +36,7 @@ from .errors import (
     TriggerParseError,
 )
 from .io import read_rows, write_results
-from .question import Question, QuestionIndex, RenderedQuestion, parse_question
+from .question import Question, QuestionIndex, RenderedQuestion, parse_question, parse_questions
 from .runner import BackendQuote, ItemResult, Quote, Runner, RunResult
 from .trigger import Trigger, parse_trigger
 
@@ -55,7 +55,7 @@ def annotate(
 ) -> RunResult:
     """High-level one-call entry point for running a battery over rows or a CSV/JSON file."""
     bat = battery if isinstance(battery, Battery) else Battery.from_yaml(battery)
-    idx = questions if isinstance(questions, QuestionIndex) else QuestionIndex.from_dir(questions)
+    idx = questions if isinstance(questions, QuestionIndex) else QuestionIndex.from_path(questions)
     rows = read_rows(data) if isinstance(data, (str, Path)) else data
 
     override_be: Backend | None = None
@@ -115,6 +115,7 @@ __all__ = [
     "get_backend",
     "list_backends",
     "parse_question",
+    "parse_questions",
     "parse_trigger",
     "read_rows",
     "register_backend",

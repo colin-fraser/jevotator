@@ -20,23 +20,30 @@ from .runner import Runner
 DEFAULT_CACHE_FILE = ".jevotator_cache.jsonl"
 
 
-def _resolve_questions_dir(explicit: str | None, battery_path: str | None = None) -> Path:
+def _resolve_questions_path(explicit: str | None, battery_path: str | None = None) -> Path:
     if explicit:
         return Path(explicit)
-    candidates: list[Path] = [Path("questions")]
+    candidates: list[Path] = [Path("questions"), Path("questions.md")]
     if battery_path:
         bdir = Path(battery_path).resolve().parent
-        candidates.extend([bdir / "questions", bdir.parent / "questions"])
+        candidates.extend(
+            [
+                bdir / "questions",
+                bdir / "questions.md",
+                bdir.parent / "questions",
+                bdir.parent / "questions.md",
+            ]
+        )
     for cand in candidates:
-        if cand.is_dir():
+        if cand.exists():
             return cand
     return Path("questions")
 
 
 def _build_runner(args: argparse.Namespace) -> tuple[Battery, QuestionIndex, Runner]:
     bpath = Path(args.battery)
-    qdir = _resolve_questions_dir(args.questions, args.battery)
-    index = QuestionIndex.from_dir(qdir)
+    qpath = _resolve_questions_path(args.questions, args.battery)
+    index = QuestionIndex.from_path(qpath)
     battery = Battery.from_yaml(bpath)
 
     override_backend = None
@@ -60,10 +67,10 @@ def _build_runner(args: argparse.Namespace) -> tuple[Battery, QuestionIndex, Run
 
 
 def _cmd_questions(args: argparse.Namespace) -> int:
-    qdir = _resolve_questions_dir(args.questions)
-    index = QuestionIndex.from_dir(qdir)
+    qpath = _resolve_questions_path(args.questions)
+    index = QuestionIndex.from_path(qpath)
     if not index:
-        print(f"No questions found in {qdir}")
+        print(f"No questions found in {qpath}")
         return 0
     for qid in sorted(index):
         q = index[qid]
@@ -77,6 +84,9 @@ def _cmd_questions(args: argparse.Namespace) -> int:
         else:
             choices = ", ".join(q.choices.keys())
             print(f"{qid}  choices=[{choices}]  params=[{params}]")
+        if q.description:
+            first_line = q.description.splitlines()[0]
+            print(f"    > {first_line}")
     return 0
 
 
@@ -187,8 +197,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # questions
-    p_q = sub.add_parser("questions", help="List indexed questions in a directory.")
-    p_q.add_argument("-q", "--questions", default=None, help="Path to questions directory (default: ./questions)")
+    p_q = sub.add_parser("questions", help="List indexed questions in a directory or Markdown file.")
+    p_q.add_argument("-q", "--questions", default=None, help="Path to questions directory or .md file (default: ./questions)")
     p_q.set_defaults(func=_cmd_questions)
 
     # backends
@@ -197,7 +207,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def _add_common(p: argparse.ArgumentParser, require_input: bool) -> None:
         p.add_argument("battery", help="Path to battery YAML file.")
-        p.add_argument("-q", "--questions", default=None, help="Path to questions directory.")
+        p.add_argument("-q", "--questions", default=None, help="Path to questions directory or .md file.")
         p.add_argument(
             "-i",
             "--input",

@@ -1,5 +1,12 @@
 # NEWS
 
+## 2026-12-10 — Multi-question Markdown banks & descriptions
+- Added multi-question Markdown support (`## <id>` sections, optional `[text]` / `[json]` / `[choice]` heading tags, optional leading ` ```yaml ` metadata blocks per question, and file-level `defaults` / `state` / `namespace` frontmatter).
+- Added optional human-only question descriptions via leading `>` blockquotes (or `description:` metadata)—shown in `jevotator questions`, never sent to annotators, and excluded from content hashes so editing notes preserves caches.
+- Added support for `**bold**` and `` `backtick` `` choice label styling in Markdown (`- **yes**: ...`, `` - `no`: ... ``).
+- Added `QuestionIndex.from_file(...)`, `QuestionIndex.from_path(...)`, and CLI `-q questions.md` support so batteries can load directly from a single `.md` file or mix single- and multi-question files in `questions/`.
+- Added [examples/questions.md](examples/questions.md).
+
 ## 2026-12-10 — Multi-annotation audits & agreement reports
 - Added top-level `audit:` blocks (single spec or list of specs) to re-run all or selected questions on a stronger/second annotator over a reproducible sample (`sample:` as a float fraction using append-stable hash sampling, or an exact integer row count).
 - Supported three branch-alignment modes: `independent` (audit walks the tree on its own answers), `mirror_primary` (audit answers the exact questions the primary run asked), and `both` (union of both, reusing cached answers).

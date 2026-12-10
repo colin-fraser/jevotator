@@ -8,22 +8,30 @@ Simple, config-based framework for conditional text annotation batteries—suppo
 pip install -e .
 ```
 
-## 1. Define questions (`questions/`)
+## 1. Define questions (`questions.md` or `questions/`)
 
-Plain text files with instructions, `- label: description` choices, optional `{{param}}` slots, and optional YAML frontmatter for defaults:
+Put many questions in a single readable Markdown file (`## <id>` sections—see [examples/questions.md](examples/questions.md)) or one question per file in a `questions/` directory. Supports `{{param}}` slots, optional YAML frontmatter for shared defaults, and choice labels with optional `**bold**` or `` `code` `` styling:
 
-```text
+```markdown
 ---
 defaults:
   unit: sentence
 ---
+## has_assertion
+
+> Optional human-only note explaining context (not sent to the annotator).
+
 Does `{{unit}}` make an assertion?
 
-- yes: States a factual, evaluative, or general claim.
-- no: A question, command, greeting, or fragment.
+- **yes**: States a factual, evaluative, or general claim.
+- **no**: A question, command, greeting, or fragment.
+
+## explain_reframe [text]
+
+In one sentence, explain the rhetorical move in `{{unit}}`.
 ```
 
-For free-text or structured JSON questions (supported by `chat` and `mock`), set `type: text` or `type: json` (with `fields:` shorthand or full JSON `schema:`, enforced via the Chat API's `json_schema` response format). Downstream questions can reference earlier answers via `{{answers.<alias>}}` or `{{answers.<alias>.<field>}}`.
+For structured JSON questions (supported by `chat` and `mock`), use `[json]` / `type: json` with a `fields:` shorthand or full JSON `schema:` (enforced via the Chat API's `json_schema` response format). Downstream questions can reference earlier answers via `{{answers.<alias>}}` or `{{answers.<alias>.<field>}}`.
 
 ## 2. Compose a battery (`battery.yaml`)
 
