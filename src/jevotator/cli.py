@@ -14,6 +14,7 @@ from .battery import Battery
 from .cache import AnswerCache
 from .errors import JevotatorError
 from .io import read_rows, write_results
+from .migrate import migrate_questions
 from .question import QuestionIndex
 from .runner import Runner
 
@@ -189,6 +190,26 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    markdown, count = migrate_questions(
+        args.source,
+        output=args.output,
+        title=args.title,
+        bold_choices=not args.plain_choices,
+        overwrite=args.overwrite,
+        verify=True,
+    )
+    if args.output is None:
+        sys.stdout.write(markdown)
+    else:
+        print(
+            f"Migrated {count} question(s) from {args.source} -> {args.output} "
+            f"(verified 100% hash-identical for cache preservation)",
+            file=sys.stderr,
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jevotator",
@@ -254,6 +275,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--json", dest="as_json", action="store_true", help="Output agreement report as JSON.")
     p_rep.set_defaults(func=_cmd_report)
 
+    # migrate
+    p_mig = sub.add_parser(
+        "migrate",
+        help="Migrate single-question files (e.g. questions/) into one Markdown bank with verified cache hashes.",
+    )
+    p_mig.add_argument("source", help="Source questions directory (or file).")
+    p_mig.add_argument("-o", "--output", default=None, help="Output .md file path (defaults to stdout).")
+    p_mig.add_argument("--title", default=None, help="Optional '# Title' heading at top of the Markdown file.")
+    p_mig.add_argument("--plain-choices", action="store_true", help="Emit '- label:' instead of '- **label**:'.")
+    p_mig.add_argument("--overwrite", action="store_true", help="Overwrite output file if it already exists.")
+    p_mig.set_defaults(func=_cmd_migrate)
+
     return parser
 
 
@@ -262,7 +295,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (JevotatorError, FileNotFoundError, ValueError) as exc:
+    except (JevotatorError, FileNotFoundError, FileExistsError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

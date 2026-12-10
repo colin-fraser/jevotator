@@ -1,5 +1,8 @@
 # NEWS
 
+## 2026-12-10 — Single-file Markdown migration utility
+- Added `jevotator migrate <questions_dir> -o questions.md` (and Python `migrate_questions` / `questions_to_markdown`) to convert directories of single-question files into one multi-question Markdown bank, lifting shared `defaults`/`state` into frontmatter and verifying 100% identical content hashes for zero cache loss.
+
 ## 2026-12-10 — Multi-question Markdown banks & descriptions
 - Added multi-question Markdown support (`## <id>` sections, optional `[text]` / `[json]` / `[choice]` heading tags, optional leading ` ```yaml ` metadata blocks per question, and file-level `defaults` / `state` / `namespace` frontmatter).
 - Added optional human-only question descriptions via leading `>` blockquotes (or `description:` metadata)—shown in `jevotator questions`, never sent to annotators, and excluded from content hashes so editing notes preserves caches.

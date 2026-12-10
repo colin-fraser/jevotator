@@ -36,6 +36,7 @@ from .errors import (
     TriggerParseError,
 )
 from .io import read_rows, write_results
+from .migrate import migrate_questions, questions_to_markdown
 from .question import Question, QuestionIndex, RenderedQuestion, parse_question, parse_questions
 from .runner import BackendQuote, ItemResult, Quote, Runner, RunResult
 from .trigger import Trigger, parse_trigger
@@ -114,9 +115,11 @@ __all__ = [
     "compute_agreement",
     "get_backend",
     "list_backends",
+    "migrate_questions",
     "parse_question",
     "parse_questions",
     "parse_trigger",
+    "questions_to_markdown",
     "read_rows",
     "register_backend",
     "write_results",
