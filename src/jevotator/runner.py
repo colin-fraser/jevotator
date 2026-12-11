@@ -562,11 +562,9 @@ class Runner:
                     if hit is not None:
                         cached_q[bid] += 1
                         answered[node.alias] = hit
-                        for br in node.branches:
-                            if br.trigger.matches(hit.choice, hit.probabilities):
-                                for child in br.children:
-                                    if (allowed_aliases is None or child.alias in allowed_aliases) and _node_sampled(child, row_key):
-                                        next_active.append(child)
+                        for child in _matching_children(node, hit):
+                            if (allowed_aliases is None or child.alias in allowed_aliases) and _node_sampled(child, row_key):
+                                next_active.append(child)
                     else:
                         uncached_q[bid] += 1
                         wave_missed_backends.add(bid)
@@ -985,11 +983,9 @@ class Runner:
             next_active: list[QuestionNode] = []
             for node in wave_nodes:
                 ans = answered[node.alias]
-                for br in node.branches:
-                    if br.trigger.matches(ans.choice, ans.probabilities):
-                        for child in br.children:
-                            if (allowed_aliases is None or child.alias in allowed_aliases) and _node_sampled(child, row_key):
-                                next_active.append(child)
+                for child in _matching_children(node, ans):
+                    if (allowed_aliases is None or child.alias in allowed_aliases) and _node_sampled(child, row_key):
+                        next_active.append(child)
             active = next_active
 
         return answered, waves, api_calls, cache_hits, cost_usd
@@ -1221,6 +1217,16 @@ class Runner:
         )
 
 
+def _matching_children(node: QuestionNode, ans: Answer) -> list[QuestionNode]:
+    out: list[QuestionNode] = []
+    for br in node.branches:
+        if br.trigger.matches(ans.choice, ans.probabilities):
+            out.extend(br.children)
+    for block in node.cases:
+        out.extend(block.matching_children(ans.data))
+    return out
+
+
 def _dedupe_wave(
     nodes: Sequence[QuestionNode],
     answered: Mapping[str, Answer],
@@ -1245,8 +1251,7 @@ def _max_remaining_calls_by_backend(
     frontier: list[QuestionNode] = [
         child
         for parent in uncached_parents
-        for br in parent.branches
-        for child in br.children
+        for child in parent.child_nodes()
         if allowed_aliases is None or child.alias in allowed_aliases
     ]
     while frontier:
@@ -1254,10 +1259,9 @@ def _max_remaining_calls_by_backend(
         next_frontier: list[QuestionNode] = []
         for node in frontier:
             seen_bids.add(backend_for(node).cache_identity)
-            for br in node.branches:
-                for child in br.children:
-                    if allowed_aliases is None or child.alias in allowed_aliases:
-                        next_frontier.append(child)
+            for child in node.child_nodes():
+                if allowed_aliases is None or child.alias in allowed_aliases:
+                    next_frontier.append(child)
         for bid in seen_bids:
             counts[bid] = counts.get(bid, 0) + 1
         frontier = next_frontier

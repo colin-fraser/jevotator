@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -10,7 +10,17 @@ from typing import Any
 
 from .errors import BatteryValidationError, TriggerParseError
 from .question import Question, QuestionIndex, canonical_sha
-from .trigger import Trigger, parse_default_trigger, parse_trigger
+from .trigger import (
+    FieldMatcher,
+    Trigger,
+    parse_default_trigger,
+    parse_field_matcher,
+    parse_field_path,
+    parse_trigger,
+    resolve_field_path,
+    unwrap_nullable_schema,
+    validate_field_matcher,
+)
 from .yaml_utils import load_yaml
 
 _ALLOWED_BATTERY_KEYS = {
@@ -34,6 +44,7 @@ _ALLOWED_NODE_KEYS = {
     "as",
     "with",
     "then",
+    "case",
     "annotator",
     "backend",
     "model",
@@ -99,6 +110,57 @@ class Branch:
 
 
 @dataclass(frozen=True)
+class CaseCondition:
+    """One `(field_path, FieldMatcher)` predicate inside a JSON `CaseRule`."""
+
+    field_path: str
+    segments: tuple[str | int, ...]
+    matcher: FieldMatcher
+
+    def matches(self, data: Any) -> bool:
+        return self.matcher.matches(resolve_field_path(data, self.segments))
+
+
+@dataclass(frozen=True)
+class CaseRule:
+    """One `when` or `else` clause inside a JSON `CaseBlock`."""
+
+    conditions: tuple[CaseCondition, ...]
+    children: tuple[QuestionNode, ...]
+    is_else: bool = False
+
+    def matches(self, data: Any) -> bool:
+        if self.is_else:
+            return True
+        return all(cond.matches(data) for cond in self.conditions)
+
+
+@dataclass(frozen=True)
+class CaseBlock:
+    """A group of JSON case rules (first-match for `case:` list; all-match per field in `case:` map)."""
+
+    rules: tuple[CaseRule, ...]
+    first_match: bool = True
+
+    def matching_children(self, data: Any) -> list[QuestionNode]:
+        out: list[QuestionNode] = []
+        matched_any = False
+        else_rule: CaseRule | None = None
+        for rule in self.rules:
+            if rule.is_else:
+                else_rule = rule
+                continue
+            if rule.matches(data):
+                matched_any = True
+                out.extend(rule.children)
+                if self.first_match:
+                    break
+        if not matched_any and else_rule is not None:
+            out.extend(else_rule.children)
+        return out
+
+
+@dataclass(frozen=True)
 class QuestionNode:
     """One question invocation inside a battery tree."""
 
@@ -106,12 +168,21 @@ class QuestionNode:
     alias: str
     with_params: dict[str, Any] = field(default_factory=dict)
     branches: tuple[Branch, ...] = ()
+    cases: tuple[CaseBlock, ...] = ()
     annotator: str | None = None
     backend: str | None = None
     model: str | None = None
     backend_config: dict[str, Any] = field(default_factory=dict)
     sample: float | None = None  # optional fraction in (0, 1] for per-node sampling
     seed: int = 0
+
+    def child_nodes(self) -> Iterator[QuestionNode]:
+        """Yield all direct child QuestionNodes across both `then:` branches and `case:` blocks."""
+        for br in self.branches:
+            yield from br.children
+        for block in self.cases:
+            for rule in block.rules:
+                yield from rule.children
 
 
 @dataclass(frozen=True)
@@ -353,8 +424,7 @@ class Battery:
         def _walk(nodes: tuple[QuestionNode, ...]) -> None:
             for node in nodes:
                 out.append(node)
-                for br in node.branches:
-                    _walk(br.children)
+                _walk(tuple(node.child_nodes()))
 
         _walk(self.roots)
         return out
@@ -531,11 +601,18 @@ class Battery:
 
             valid_choices = set(q.choices.keys())
             for br in node.branches:
-                if q.kind in ("text", "json"):
+                if q.kind == "text":
                     if not br.trigger.always:
                         errors.append(
-                            f"Branch {br.trigger.raw!r} on {q.kind} question {node.question_id!r} "
+                            f"Branch {br.trigger.raw!r} on text question {node.question_id!r} "
                             f"cannot match choice labels; use '*' / 'always' to chain unconditionally."
+                        )
+                elif q.kind == "json":
+                    if not br.trigger.always:
+                        errors.append(
+                            f"Branch {br.trigger.raw!r} on json question {node.question_id!r} "
+                            f"cannot match choice labels; use 'case:' to branch on JSON fields, "
+                            f"or '*' / 'always' to chain unconditionally."
                         )
                 else:
                     bad_labels = sorted(br.trigger.referenced_labels - valid_choices)
@@ -552,6 +629,28 @@ class Battery:
                 for child in br.children:
                     _check(child, (*ancestors, (node.alias, node.question_id)))
 
+            if node.cases:
+                if q.kind != "json":
+                    errors.append(
+                        f"Question {node.question_id!r} (alias {node.alias!r}) has type {q.kind!r}; "
+                        f"'case:' is only valid on 'json' questions (use 'then:' for choice questions)."
+                    )
+                for block in node.cases:
+                    for rule in block.rules:
+                        if q.kind == "json":
+                            for cond in rule.conditions:
+                                errors.extend(
+                                    validate_field_matcher(
+                                        cond.field_path,
+                                        cond.segments,
+                                        cond.matcher,
+                                        q.schema,
+                                        question_id=node.question_id,
+                                    )
+                                )
+                        for child in rule.children:
+                            _check(child, (*ancestors, (node.alias, node.question_id)))
+
         for root in self.roots:
             _check(root, ())
 
@@ -559,7 +658,11 @@ class Battery:
         alias_to_qid = dict(self.unique_aliases())
         seen_audit_names: set[str] = set()
         has_prob_triggers = any(
-            br.trigger.uses_probability for n in self.all_nodes() for br in n.branches
+            n.question_id in index
+            and index[n.question_id].kind == "choice"
+            and br.trigger.uses_probability
+            for n in self.all_nodes()
+            for br in n.branches
         )
         for audit in self.audits:
             if audit.name in seen_audit_names:
@@ -659,8 +762,16 @@ def _is_valid_ancestor_param(
     for field_name in parts[1:]:
         if not isinstance(cur, Mapping):
             return False
-        props = cur.get("properties")
+        eff, _, _ = unwrap_nullable_schema(cur)
+        if eff is None:
+            return True
+        props = eff.get("properties")
         if not isinstance(props, Mapping) or field_name not in props:
+            if eff.get("additionalProperties") is True:
+                return True
+            if isinstance(eff.get("additionalProperties"), Mapping):
+                cur = eff["additionalProperties"]
+                continue
             return False
         cur = props[field_name]
     return True
@@ -677,9 +788,8 @@ def _required_aliases_for_targets(
         if node.alias in targets:
             needed.add(node.alias)
             needed.update(ancestors)
-        for br in node.branches:
-            for child in br.children:
-                _walk(child, [*ancestors, node.alias])
+        for child in node.child_nodes():
+            _walk(child, [*ancestors, node.alias])
 
     for r in roots:
         _walk(r, [])
@@ -872,6 +982,128 @@ def _parse_branches(raw_branches: Any, default_trigger: str, ctx: str) -> tuple[
     return tuple(branches)
 
 
+def _parse_cases(raw_cases: Any, default_trigger: str, ctx: str) -> tuple[CaseBlock, ...]:
+    if raw_cases is None:
+        return ()
+
+    if isinstance(raw_cases, list):
+        if not raw_cases:
+            raise BatteryValidationError(f"{ctx}: 'case' list cannot be empty")
+        rules: list[CaseRule] = []
+        has_when = False
+        for i, entry in enumerate(raw_cases):
+            ectx = f"{ctx}[{i}]"
+            if not isinstance(entry, dict) or not entry:
+                raise BatteryValidationError(
+                    f"{ectx}: expected a '{{when: ..., then: ...}}' or '{{else: ...}}' mapping"
+                )
+            if "else" in entry:
+                extra = set(entry.keys()) - {"else"}
+                if extra:
+                    raise BatteryValidationError(
+                        f"{ectx}: 'else' clause cannot have extra key(s): {', '.join(sorted(extra))}"
+                    )
+                if i != len(raw_cases) - 1:
+                    raise BatteryValidationError(f"{ectx}: 'else' must be the last clause in 'case'")
+                children = _parse_branch_target(entry["else"], default_trigger=default_trigger, ctx=f"{ectx}.else")
+                rules.append(CaseRule(conditions=(), children=children, is_else=True))
+                continue
+
+            unknown = set(entry.keys()) - {"when", "then"}
+            if unknown:
+                raise BatteryValidationError(
+                    f"{ectx}: unknown case clause key(s): {', '.join(sorted(unknown))} "
+                    f"(expected 'when'/'then' or 'else')"
+                )
+            if "when" not in entry or "then" not in entry:
+                raise BatteryValidationError(f"{ectx}: case clause must specify both 'when' and 'then'")
+
+            when_raw = entry["when"]
+            if not isinstance(when_raw, dict) or not when_raw:
+                raise BatteryValidationError(
+                    f"{ectx}.when: must be a non-empty mapping of {{field: condition}}"
+                )
+            conds: list[CaseCondition] = []
+            for raw_field, raw_matcher in when_raw.items():
+                if not isinstance(raw_field, str) or not raw_field.strip():
+                    raise BatteryValidationError(f"{ectx}.when: field names must be non-empty strings")
+                fp = raw_field.strip()
+                try:
+                    segs = parse_field_path(fp)
+                    matcher = parse_field_matcher(raw_matcher)
+                except TriggerParseError as exc:
+                    raise BatteryValidationError(f"{ectx}.when.{fp}: {exc}") from exc
+                conds.append(CaseCondition(field_path=fp, segments=segs, matcher=matcher))
+
+            children = _parse_branch_target(entry["then"], default_trigger=default_trigger, ctx=f"{ectx}.then")
+            rules.append(CaseRule(conditions=tuple(conds), children=children))
+            has_when = True
+
+        if not has_when:
+            raise BatteryValidationError(f"{ctx}: 'case' list must contain at least one 'when' clause")
+        return (CaseBlock(rules=tuple(rules), first_match=True),)
+
+    if isinstance(raw_cases, dict):
+        if not raw_cases:
+            raise BatteryValidationError(f"{ctx}: 'case' mapping cannot be empty")
+        blocks: list[CaseBlock] = []
+        for raw_field, raw_map in raw_cases.items():
+            if not isinstance(raw_field, str) or not raw_field.strip():
+                raise BatteryValidationError(f"{ctx}: field name in 'case' must be a non-empty string")
+            fp = raw_field.strip()
+            try:
+                segs = parse_field_path(fp)
+            except TriggerParseError as exc:
+                raise BatteryValidationError(f"{ctx}.{fp}: {exc}") from exc
+
+            if not isinstance(raw_map, dict) or not raw_map:
+                raise BatteryValidationError(
+                    f"{ctx}.{fp}: expected a non-empty mapping of {{value_matcher: follow_up}}"
+                )
+
+            field_rules: list[CaseRule] = []
+            else_rule: CaseRule | None = None
+            for raw_key, target in raw_map.items():
+                if isinstance(raw_key, str) and raw_key.strip() == "else":
+                    if else_rule is not None:
+                        raise BatteryValidationError(f"{ctx}.{fp}: duplicate 'else' branch")
+                    children = _parse_branch_target(
+                        target, default_trigger=default_trigger, ctx=f"{ctx}.{fp}.else"
+                    )
+                    else_rule = CaseRule(conditions=(), children=children, is_else=True)
+                    continue
+
+                try:
+                    matcher = parse_field_matcher(raw_key)
+                except TriggerParseError as exc:
+                    raise BatteryValidationError(
+                        f"{ctx}.{fp}: invalid matcher {raw_key!r}: {exc}"
+                    ) from exc
+                children = _parse_branch_target(
+                    target, default_trigger=default_trigger, ctx=f"{ctx}.{fp}.{matcher.raw}"
+                )
+                field_rules.append(
+                    CaseRule(
+                        conditions=(CaseCondition(field_path=fp, segments=segs, matcher=matcher),),
+                        children=children,
+                    )
+                )
+
+            if not field_rules:
+                raise BatteryValidationError(
+                    f"{ctx}.{fp}: must contain at least one matcher branch besides 'else'"
+                )
+            if else_rule is not None:
+                field_rules.append(else_rule)
+            blocks.append(CaseBlock(rules=tuple(field_rules), first_match=False))
+        return tuple(blocks)
+
+    raise BatteryValidationError(
+        f"{ctx}: 'case' must be a list of when/then clauses or a mapping of {{field: {{matcher: follow_up}}}}, "
+        f"got {type(raw_cases).__name__}"
+    )
+
+
 def _parse_node(item: Any, default_trigger: str, ctx: str) -> QuestionNode:
     if isinstance(item, str):
         qid = item.strip()
@@ -937,12 +1169,16 @@ def _parse_node(item: Any, default_trigger: str, ctx: str) -> QuestionNode:
         if isinstance(node_seed_raw, bool) or not isinstance(node_seed_raw, int):
             raise BatteryValidationError(f"{ctx}.seed must be an integer, got {node_seed_raw!r}")
 
+        if item.get("then") is not None and item.get("case") is not None:
+            raise BatteryValidationError(f"{ctx}({alias}): specify either 'then' or 'case', not both")
         branches = _parse_branches(item.get("then"), default_trigger=default_trigger, ctx=f"{ctx}({alias})")
+        cases = _parse_cases(item.get("case"), default_trigger=default_trigger, ctx=f"{ctx}({alias}).case")
         return QuestionNode(
             question_id=qid,
             alias=alias,
             with_params=dict(with_params),
             branches=branches,
+            cases=cases,
             annotator=annotator.strip() if annotator is not None else None,
             backend=node_backend.strip() if node_backend is not None else None,
             model=node_model,

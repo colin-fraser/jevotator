@@ -76,6 +76,11 @@ questions:
               question: contestability
               annotator: judge
   - reframe
+  - question: extract_reframe
+    annotator: judge
+    case:                      # branch on JSON fields (mapping = field switches; list = ordered when/then/else)
+      phrases:
+        nonempty: explain_reframe
 
 audit:                       # optional QC pass on a reproducible subset (prints agreement report)
   annotator: judge

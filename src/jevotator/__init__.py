@@ -24,7 +24,16 @@ from .backends import (
     list_backends,
     register_backend,
 )
-from .battery import AnnotatorSpec, AuditSpec, Battery, Branch, QuestionNode
+from .battery import (
+    AnnotatorSpec,
+    AuditSpec,
+    Battery,
+    Branch,
+    CaseBlock,
+    CaseCondition,
+    CaseRule,
+    QuestionNode,
+)
 from .cache import AnswerCache
 from .errors import (
     BackendError,
@@ -39,7 +48,7 @@ from .io import read_rows, write_results
 from .migrate import migrate_questions, questions_to_markdown
 from .question import Question, QuestionIndex, RenderedQuestion, parse_question, parse_questions
 from .runner import BackendQuote, ItemResult, Quote, Runner, RunResult
-from .trigger import Trigger, parse_trigger
+from .trigger import FieldMatcher, Trigger, parse_field_matcher, parse_trigger
 
 
 def annotate(
@@ -92,9 +101,13 @@ __all__ = [
     "BatteryValidationError",
     "Branch",
     "BudgetExceededError",
+    "CaseBlock",
+    "CaseCondition",
+    "CaseRule",
     "ChatBackend",
     "DecideResult",
     "DecisionsBackend",
+    "FieldMatcher",
     "ItemResult",
     "JevBackend",
     "JevotatorError",
@@ -116,6 +129,7 @@ __all__ = [
     "get_backend",
     "list_backends",
     "migrate_questions",
+    "parse_field_matcher",
     "parse_question",
     "parse_questions",
     "parse_trigger",
